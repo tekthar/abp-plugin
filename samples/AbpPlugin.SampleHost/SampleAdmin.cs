@@ -11,7 +11,10 @@ namespace AbpPlugin.SampleHost;
 /// </summary>
 public static class SampleAdmin
 {
-    public sealed record PluginRow(string Key, string Name, string Version, string State, string? SignatureKind, string? Signer, string? LastError);
+    public sealed record PluginRow(string Key, string Name, string Version, string State, string? SignatureKind, string? Signer, string? LastError,
+        string? PreviousVersion, string? HeldVersion, string? HeldReason);
+
+    public sealed record RolloutRow(string FromVersion, string Version, bool GoingBack, string Stage, string? Error);
 
     public sealed record PublisherInput(string? Name, string? PublicKey);
 
@@ -29,6 +32,13 @@ public static class SampleAdmin
 
         admin.MapPost("/plugins/{key}/upgrade", (string key, HttpRequest request, PluginManager manager, IUnitOfWorkManager units, CancellationToken cancellationToken) =>
             WithPackageAsync(request, path => InUnitAsync(units, async () => Results.Ok(Row(await manager.UpgradeAsync(key, path, cancellationToken: cancellationToken))))));
+
+        admin.MapPost("/plugins/{key}/go-back", (string key, bool? evenIfMigrated, PluginManager manager, IUnitOfWorkManager units, CancellationToken cancellationToken) =>
+            InUnitAsync(units, async () => Results.Ok(Row(await manager.GoBackAsync(key, evenIfMigrated ?? false, cancellationToken: cancellationToken)))));
+
+        admin.MapGet("/plugins/{key}/rollouts", (string key, PluginManager manager, IUnitOfWorkManager units, CancellationToken cancellationToken) =>
+            InUnitAsync(units, async () => Results.Ok((await manager.RolloutsAsync(key, cancellationToken: cancellationToken))
+                .Select(r => new RolloutRow(r.FromVersion, r.Version, r.GoingBack, r.Stage, r.Error)))));
 
         admin.MapPost("/plugins/{key}/disable", (string key, PluginManager manager, IUnitOfWorkManager units, CancellationToken cancellationToken) =>
             InUnitAsync(units, async () => Results.Ok(Row(await manager.DisableAsync(key, cancellationToken)))));
@@ -59,7 +69,8 @@ public static class SampleAdmin
     }
 
     private static PluginRow Row(PluginInstallation row) =>
-        new(row.Key, row.Name, row.Version, row.State.ToString(), row.SignatureKind, row.Signer, row.LastError);
+        new(row.Key, row.Name, row.Version, row.State.ToString(), row.SignatureKind, row.Signer, row.LastError,
+            row.CanGoBack ? row.PreviousVersion : null, row.HeldVersion, row.HeldReason);
 
     /// <summary>One unit of work for the call, committed when it succeeds; a refusal answers 400 with its reason.</summary>
     private static async Task<IResult> InUnitAsync(IUnitOfWorkManager units, Func<Task<IResult>> action)

@@ -79,10 +79,17 @@ public sealed class PluginPackages(IBlobContainer<PluginPackagesContainer> store
     /// The plugin's folder on this node: the cached one when it came from the package the row names, else the package
     /// fetched from storage, checked against the row's hash, and unpacked in its place.
     /// </summary>
-    public async Task<string> FetchAsync(PluginInstallation row, CancellationToken cancellationToken)
+    public Task<string> FetchAsync(PluginInstallation row, CancellationToken cancellationToken) =>
+        FetchAsync(row.Key, row.Version, row.PackageHash, row.PackageBlob!, cancellationToken);
+
+    /// <summary>
+    /// A version's folder on this node from its package in storage, by the package's name and hash: the installed one's,
+    /// the previous one's (going back), or a rollout's (a new version every server tries before any switches).
+    /// </summary>
+    public async Task<string> FetchAsync(string key, string version, string? packageHash, string packageBlob, CancellationToken cancellationToken)
     {
-        string folder = Path.Combine(options.Value.PluginsRoot, row.Key, row.Version);
-        if (await MarkedAsync(folder, row.PackageHash, cancellationToken))
+        string folder = Path.Combine(options.Value.PluginsRoot, key, version);
+        if (await MarkedAsync(folder, packageHash, cancellationToken))
         {
             return folder;
         }
@@ -91,11 +98,11 @@ public sealed class PluginPackages(IBlobContainer<PluginPackagesContainer> store
         string unpacked = folder + ".incoming-" + Guid.NewGuid().ToString("N")[..8];
         try
         {
-            await using (Stream? source = await store.GetOrNullAsync(row.PackageBlob!, cancellationToken))
+            await using (Stream? source = await store.GetOrNullAsync(packageBlob, cancellationToken))
             {
                 if (source is null)
                 {
-                    throw new PluginPackageException(NotInStorage(row.Key, row.Version), mismatch: false);
+                    throw new PluginPackageException(NotInStorage(key, version), mismatch: false);
                 }
 
                 await using FileStream write = File.Create(zip);
@@ -108,10 +115,10 @@ public sealed class PluginPackages(IBlobContainer<PluginPackagesContainer> store
                 hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(read, cancellationToken));
             }
 
-            if (!string.Equals(hash, row.PackageHash, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(hash, packageHash, StringComparison.OrdinalIgnoreCase))
             {
                 throw new PluginPackageException(
-                    $"The package of '{row.Key}' {row.Version} in storage isn't the one installed (its hash doesn't match), so it isn't loaded.", mismatch: true);
+                    $"The package of '{key}' {version} in storage isn't the one installed (its hash doesn't match), so it isn't loaded.", mismatch: true);
             }
 
             await ZipFile.ExtractToDirectoryAsync(zip, unpacked, cancellationToken);
@@ -200,15 +207,36 @@ public sealed class PluginPackages(IBlobContainer<PluginPackagesContainer> store
 }
 
 /// <summary>
-/// Keeps each node's plugins in line with the plugins table: every <c>PluginHost:ReconcileSeconds</c> (15),
-/// what another node installed, upgraded, disabled or uninstalled happens here too, and what couldn't load at start
-/// (storage out of reach) is tried again.
+/// Keeps each node's plugins in line with the plugins table: every <c>PluginHost:ReconcileSeconds</c> (15), this server
+/// says it's there (<see cref="PluginServer"/>), and what another node installed, upgraded, disabled or uninstalled
+/// happens here too, and what couldn't load at start (storage out of reach) is tried again. Every
+/// <c>PluginHost:AnswerSeconds</c> (2) it answers the rollouts other servers started (<see cref="PluginManager.AnswerRolloutsAsync"/>).
+/// Stopping, it says it's gone, so no rollout waits for it.
 /// </summary>
-public sealed class PluginReconciler(PluginManager manager, IConfiguration configuration, ILogger<PluginReconciler> logger) : BackgroundService
+public sealed class PluginReconciler(PluginManager manager, PluginRolloutStore servers, IConfiguration configuration, ILogger<PluginReconciler> logger) : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
         TimeSpan every = TimeSpan.FromSeconds(Math.Max(5, configuration.GetValue("PluginHost:ReconcileSeconds", 15)));
+        TimeSpan answer = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("PluginHost:AnswerSeconds", 2), 1, every.TotalSeconds));
+        // The heartbeat runs apart from the work, so a server busy loading or migrating is still seen as there.
+        return Task.WhenAll(
+            LoopAsync(every, stoppingToken, servers.BeatAsync, "Saying this server is there failed"),
+            LoopAsync(answer, stoppingToken, async token =>
+            {
+                await manager.AnswerRolloutsAsync(token);
+                if (DateTime.UtcNow >= _due)
+                {
+                    _due = DateTime.UtcNow + every;
+                    await manager.ReconcileAsync(token);
+                }
+            }, "Answering rollouts or bringing plugins in line with the table failed"));
+    }
+
+    private DateTime _due = DateTime.UtcNow;
+
+    private async Task LoopAsync(TimeSpan every, CancellationToken stoppingToken, Func<CancellationToken, Task> round, string failed)
+    {
         try
         {
             while (!stoppingToken.IsCancellationRequested)
@@ -216,16 +244,30 @@ public sealed class PluginReconciler(PluginManager manager, IConfiguration confi
                 await Task.Delay(every, stoppingToken);
                 try
                 {
-                    await manager.ReconcileAsync(stoppingToken);
+                    await round(stoppingToken);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
-                    logger.LogError(ex, "Bringing plugins in line with the table failed; it runs again shortly.");
+                    // Whatever it was (a storage call's own timeout included), the next round tries again.
+                    logger.LogError(ex, "{What}; it runs again shortly.", failed);
                 }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
+        }
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await base.StopAsync(cancellationToken);
+        try
+        {
+            await servers.LeaveAsync(cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "This server's row couldn't be removed; the others stop waiting for it once it's quiet.");
         }
     }
 }

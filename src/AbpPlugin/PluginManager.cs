@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -12,8 +13,9 @@ using AbpPlugin.Packaging;
 namespace AbpPlugin.Hosting;
 
 /// <summary>
-/// Moves plugins through their lifecycle: install, enable, disable, upgrade, uninstall.
-/// One operation at a time; state is persisted so every node (and every restart) agrees.
+/// Moves plugins through their lifecycle: install, enable, disable, upgrade, go back, uninstall.
+/// One operation at a time; state is persisted so every node (and every restart) agrees. An upgrade and going back
+/// move every server or none (<see cref="PluginRollout"/>).
 /// </summary>
 public sealed class PluginManager(
     PluginRuntime runtime,
@@ -29,6 +31,8 @@ public sealed class PluginManager(
     IOptions<PluginHostServiceOptions> hostServiceOptions,
     IPluginChanges changes,
     PluginDevelopment development,
+    PluginRolloutStore rollouts,
+    PluginServerIdentity self,
     ILogger<PluginManager> logger) : ISingletonDependency
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -50,6 +54,9 @@ public sealed class PluginManager(
         // Servers starting together install the image's system plugins one at a time: the next finds them in
         // the table, rather than both finding none and both adding the row.
         await using IAsyncDisposable held = await AbpCluster.ClusterLocks.TakeAsync(ConnectionString, LockKey("system-plugins"), cancellationToken);
+        // And the rollouts' turn: a rollout and this start don't write the plugins' rows at once. A server starting isn't
+        // waited for by a rollout (it says it's there once it has started), so it waits for one under way to end.
+        await using IAsyncDisposable turn = await TakeRolloutTurnAsync(cancellationToken);
         // A system plugin whose folder isn't signed with a release key isn't installed, upgraded or loaded.
         Dictionary<string, string> refused = new(StringComparer.Ordinal);
         foreach (string folder in options.Value.SystemPluginFolders.Where(Directory.Exists))
@@ -130,7 +137,7 @@ public sealed class PluginManager(
             {
                 try
                 {
-                    await EnableAsync(row.Key, cancellationToken);
+                    await EnableHereAsync(row.Key, cancellationToken);
                 }
                 catch (PluginHeldException ex)
                 {
@@ -142,6 +149,9 @@ public sealed class PluginManager(
                 }
             }
         }
+
+        // Ready: from now on an upgrade waits for this server's answer too.
+        await rollouts.BeatAsync(cancellationToken);
     }
 
     public async Task StopAllAsync()
@@ -254,7 +264,15 @@ public sealed class PluginManager(
         }
     }
 
+    /// <summary>Loads a plugin again and marks it enabled, in the rollouts' turn (no rollout runs meanwhile).</summary>
     public async Task<PluginInstallation> EnableAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await using IAsyncDisposable turn = await TakeRolloutTurnAsync(cancellationToken);
+        return await EnableHereAsync(key, cancellationToken);
+    }
+
+    /// <summary>Enables a plugin, its caller holding the rollouts' turn.</summary>
+    private async Task<PluginInstallation> EnableHereAsync(string key, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -284,7 +302,15 @@ public sealed class PluginManager(
         }
     }
 
+    /// <summary>Stops and unloads a plugin and marks it disabled, in the rollouts' turn (no rollout runs meanwhile).</summary>
     public async Task<PluginInstallation> DisableAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await using IAsyncDisposable turn = await TakeRolloutTurnAsync(cancellationToken);
+        return await DisableHereAsync(key, cancellationToken);
+    }
+
+    /// <summary>Disables a plugin, its caller holding the rollouts' turn.</summary>
+    private async Task<PluginInstallation> DisableHereAsync(string key, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -308,11 +334,18 @@ public sealed class PluginManager(
     }
 
     /// <summary>
-    /// Loads the new version next to the old one, migrates, then swaps it in atomically.
-    /// Callers in flight finish on the old version; new calls go to the new one.
+    /// Upgrades an installed plugin to a newer version, on every server or none: each server first loads the new version
+    /// and lets it go again; once all can, this one migrates and switches, then the others switch; when one can't, every
+    /// server stays on, or goes back to, the version before, and the new one is held (<see cref="PluginInstallation.HeldVersion"/>).
+    /// The version upgraded from is kept, to go back to (<see cref="GoBackAsync"/>), until the next upgrade succeeds.
+    /// Callers in flight finish on the old version; new calls go to the new one. A disabled plugin stays disabled, its
+    /// files and schema upgraded.
     /// </summary>
     public async Task<PluginInstallation> UpgradeAsync(string key, string sourcePath, bool fromImage = false, CancellationToken cancellationToken = default)
     {
+        // One rollout at a time on the site, taken before this server's gate: a server waiting its turn still answers the
+        // rollout under way. A system plugin from the image is upgraded as its server starts, under the start's lock.
+        await using IAsyncDisposable? turn = fromImage ? null : await TakeRolloutTurnAsync(cancellationToken);
         await _gate.WaitAsync(cancellationToken);
         string? unpacked = null;
         try
@@ -353,6 +386,14 @@ public sealed class PluginManager(
                 await trust.EnsureMayInstallAsync(manifest, check, row, cancellationToken);
             }
 
+            if (!fromImage && !rebuild)
+            {
+                string stored = CopyToStore(source, manifest);
+                (string hash, string blob) = await packages.StoreAsync(stored, manifest, cancellationToken);
+                await PluginPackages.MarkAsync(stored, hash, cancellationToken);
+                return await RollOutAsync(row, new RolloutTarget(manifest, stored, hash, blob, check), goingBack: false, reason: null);
+            }
+
             string folder = CopyToStore(source, manifest, fresh: rebuild);
             (string? Hash, string? Blob) package = (null, null);
             if (!fromImage)
@@ -391,6 +432,13 @@ public sealed class PluginManager(
             }
 
             string? replaced = row.PackageBlob;
+            // The image's version comes after any kept from an upgrade by package: that one is no longer the one before.
+            string? dropped = fromImage ? row.PreviousPackageBlob : null;
+            if (fromImage)
+            {
+                (row.PreviousVersion, row.PreviousPackageHash, row.PreviousPackageBlob, row.UpgradeMigrated) = (null, null, null, false);
+            }
+
             row.Version = manifest.Version;
             row.Name = manifest.Name;
             row.InstallPath = folder;
@@ -404,6 +452,7 @@ public sealed class PluginManager(
                 await packages.DeleteAsync(replaced, cancellationToken);
             }
 
+            await packages.DeleteAsync(dropped, cancellationToken);
             return row;
         }
         finally
@@ -414,15 +463,629 @@ public sealed class PluginManager(
         }
     }
 
+    /// <summary>
+    /// Goes back to the version the plugin was upgraded from, on every server or none, and holds the version gone back
+    /// from, so it isn't taken by itself again (an admin may still install it). The plugin's data stays as it is: when
+    /// the installed version migrated its tables as it came in, going back is refused unless <paramref name="evenIfMigrated"/>,
+    /// the admin's word, on the publisher's, that the version before runs on them. Allowed in safe mode, where it changes
+    /// the table only, so a site a new version broke can go back before it starts normally.
+    /// </summary>
+    /// <param name="reason">Why, for people, recorded as the held version's reason; by default that an admin went back.</param>
+    public async Task<PluginInstallation> GoBackAsync(string key, bool evenIfMigrated = false, string? reason = null, CancellationToken cancellationToken = default)
+    {
+        await using IAsyncDisposable turn = await TakeRolloutTurnAsync(cancellationToken);
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            PluginInstallation row = await FindAsync(key, cancellationToken) ?? throw new PluginException($"Plugin '{key}' is not installed.");
+            if (!row.CanGoBack)
+            {
+                throw new PluginException($"'{row.Name}' has no earlier version kept to go back to. The version before an upgrade is kept until the next upgrade, and not after going back.");
+            }
+
+            string to = row.PreviousVersion!;
+            if (row.UpgradeMigrated && !evenIfMigrated)
+            {
+                throw new PluginMigratedException($"'{row.Name}' {row.Version} changed its tables when it was installed. Going back to {to} leaves them as {row.Version} made them, and {to} may not run on them. Go back anyway only if its publisher says {to} runs on them.");
+            }
+
+            string folder = await packages.FetchAsync(row.Key, to, row.PreviousPackageHash, row.PreviousPackageBlob!, cancellationToken);
+            PluginManifest manifest = PluginManifest.Load(folder);
+            if (manifest.Key != row.Key || manifest.Version != to)
+            {
+                throw new PluginException($"The package kept for '{row.Key}' {to} is '{manifest.Key}' {manifest.Version}, so it isn't gone back to.");
+            }
+
+            EnsureFits(folder, manifest);
+            if (!HeldBack(row.IsSystem))
+            {
+                CheckRequirements(manifest);
+                CheckSettings(manifest);
+            }
+
+            // Trusted as any version coming in: a key the admins removed since, or unsigned packages turned off, refuse it.
+            PluginSignatureCheck check = await trust.CheckAsync(folder, cancellationToken);
+            await trust.EnsureMayInstallAsync(manifest, check, row, cancellationToken);
+            return await RollOutAsync(row, new RolloutTarget(manifest, folder, row.PreviousPackageHash, row.PreviousPackageBlob!, check), goingBack: true, reason);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>The plugin's rollouts, newest first: versions taken, refused, gone back from, and why.</summary>
+    public Task<List<PluginRollout>> RolloutsAsync(string key, int take = 20, CancellationToken cancellationToken = default) =>
+        rollouts.HistoryAsync(key, Math.Clamp(take, 1, 200), cancellationToken);
+
+    /// <summary>The site's turn for a rollout: one at a time, on every server.</summary>
+    private Task<IAsyncDisposable> TakeRolloutTurnAsync(CancellationToken cancellationToken) =>
+        AbpCluster.ClusterLocks.TakeAsync(ConnectionString, LockKey("plugin-rollout"), cancellationToken);
+
+    /// <summary>A version a rollout moves to: its manifest, this server's folder of it, its package in storage, its signature.</summary>
+    private sealed record RolloutTarget(PluginManifest Manifest, string Folder, string? Hash, string Blob, PluginSignatureCheck Check);
+
+    /// <summary>
+    /// Moves every server from the installed version to <paramref name="target"/>, or none, under the rollout's turn and
+    /// this server's gate. Once its record is written it runs to the end, whatever the caller's cancellation: each wait
+    /// lasts at most <c>PluginHost:RolloutSeconds</c>.
+    /// <list type="number">
+    /// <item>Trying: this server loads the version, keeping it; every other server seen as the stage starts loads it and
+    /// lets it go, and answers. A server that can't, or doesn't answer in time, refuses it: no server switched.</item>
+    /// <item>This server migrates and seeds it, switches, and writes the table, which keeps the version before (an
+    /// upgrade) or drops it (going back).</item>
+    /// <item>Switching: every other server that runs the plugin switches, and answers. One that can't, or a table that no
+    /// longer names the version running, sends every server back to the version before, with the table as it was.</item>
+    /// </list>
+    /// </summary>
+    private async Task<PluginInstallation> RollOutAsync(PluginInstallation row, RolloutTarget target, bool goingBack, string? reason)
+    {
+        CancellationToken none = CancellationToken.None;
+        string from = row.Version, to = target.Manifest.Version;
+        bool here = !HeldBack(row.IsSystem);
+        PluginRollout rollout = new(Guid.NewGuid(), row.Key, from, to, target.Hash, target.Blob, goingBack, self.Id);
+        try
+        {
+            await rollouts.SaveAsync(rollout, isNew: true, none);
+        }
+        catch
+        {
+            if (!goingBack)
+            {
+                await DeleteQuietlyAsync(target.Blob);
+            }
+
+            throw;
+        }
+
+        logger.LogInformation("Plugin {Key}: {What} {From} -> {To} on every server", row.Key, goingBack ? "going back" : "upgrading", from, to);
+
+        LoadedPlugin? next = null;
+        string? refusal = null;
+        try
+        {
+            next = here ? Load(target.Manifest, target.Folder) : null;
+        }
+        catch (Exception ex)
+        {
+            refusal = $"this server ('{self.Name}') couldn't load it: {Sentence(ex.Message)}";
+        }
+
+        LoadedPlugin? running = runtime.Find(row.Key);
+        bool migrated = false;
+        if (refusal is null)
+        {
+            await AnswerQuietlyAsync(rollout.Id, PluginRolloutStages.Trying);
+            refusal = await WaitForOthersAsync(rollout, PluginRolloutStages.Trying);
+        }
+
+        if (refusal is null && next is not null)
+        {
+            try
+            {
+                migrated = !goingBack && await AddsMigrationsAsync(row, next, running);
+                await PrepareAsync(next, runSeeders: true, none);
+            }
+            catch (Exception ex)
+            {
+                refusal = $"it didn't migrate or seed: {Sentence(ex.Message)}";
+            }
+        }
+
+        if (refusal is not null)
+        {
+            if (next is not null)
+            {
+                await ReleaseAsync(next);
+            }
+
+            rollout.End(PluginRolloutStages.Refused, refusal);
+            await rollouts.SaveAsync(rollout, isNew: false, none);
+            if (!goingBack)
+            {
+                row.Hold(to, refusal);
+                await SaveAsync(row, isNew: false, none);
+                await DeleteQuietlyAsync(target.Blob);
+            }
+
+            logger.LogWarning("Plugin {Key}: {To} not taken, every server stays on {From}: {Why}", row.Key, to, from, refusal);
+            throw new PluginRolloutException(goingBack
+                ? $"'{row.Name}' didn't go back to {to}, and every server stays on {from}: {refusal}"
+                : $"'{row.Name}' {to} wasn't installed, and every server stays on {from}: {refusal}", wentBack: false);
+        }
+
+        // This server switches, then the table names the version, and the others follow. The version that ran here is
+        // let go only once the table names the new one: until then this server can still go back to it by itself.
+        PluginRowState before = row.Remember();
+        string? fromBlob = row.PackageBlob;
+        string? older = goingBack ? null : row.PreviousPackageBlob;
+        // The version before as this server has it, to record its manifest again should every server go back.
+        string? fromFolder = running?.Folder ?? (Directory.Exists(before.InstallPath) ? before.InstallPath : null);
+        bool switched = SwitchHere(row, next, running);
+        if (goingBack)
+        {
+            (row.PreviousVersion, row.PreviousPackageHash, row.PreviousPackageBlob, row.UpgradeMigrated) = (null, null, null, false);
+            row.Hold(from, reason ?? $"An admin went back to {to}.");
+        }
+        else
+        {
+            (row.PreviousVersion, row.PreviousPackageHash, row.PreviousPackageBlob, row.UpgradeMigrated) = (from, row.PackageHash, row.PackageBlob, migrated);
+            row.ClearHoldUpTo(to);
+        }
+
+        row.Version = to;
+        row.Name = target.Manifest.Name;
+        row.InstallPath = target.Folder;
+        (row.PackageHash, row.PackageBlob) = (target.Hash, target.Blob);
+        row.Signed(target.Check);
+        row.LastError = null;
+        rollout.Stage = PluginRolloutStages.Switching;
+        try
+        {
+            await SaveAsync(row, isNew: false, none, installedFrom: target.Folder, rollout: rollout);
+        }
+        catch (Exception ex)
+        {
+            // The table still names the version before: so does this server, and no other switched.
+            logger.LogError(ex, "Plugin {Key}: the table couldn't name {To}; every server stays on {From}", row.Key, to, from);
+            if (switched)
+            {
+                if (running is not null)
+                {
+                    runtime.Activate(running);
+                }
+                else
+                {
+                    runtime.Deactivate(next!);
+                }
+            }
+
+            if (next is not null)
+            {
+                await ReleaseAsync(next);
+            }
+
+            try
+            {
+                rollout.End(PluginRolloutStages.Refused, $"the table couldn't be written: {Sentence(ex.Message)}");
+                await rollouts.SaveAsync(rollout, isNew: false, none);
+            }
+            catch (Exception again)
+            {
+                logger.LogWarning(again, "Plugin {Key}: the rollout's end couldn't be recorded", row.Key);
+            }
+
+            if (!goingBack)
+            {
+                await DeleteQuietlyAsync(target.Blob);
+            }
+
+            throw;
+        }
+
+        if (switched && running is not null)
+        {
+            await ReleaseAsync(running);
+        }
+        else if (next is not null && !switched)
+        {
+            await ReleaseAsync(next); // disabled: files and schema moved, stays disabled
+        }
+
+        changes.Notify();
+        await AnswerQuietlyAsync(rollout.Id, PluginRolloutStages.Switching);
+
+        string? failure = row.State == PluginState.Enabled ? await WaitForOthersAsync(rollout, PluginRolloutStages.Switching) : null;
+        // The table as the others left it: one that couldn't load the version marks it failed there.
+        failure ??= await StillNamesAsync(row, to);
+        if (failure is null)
+        {
+            rollout.End(PluginRolloutStages.Done);
+            await rollouts.SaveAsync(rollout, isNew: false, none);
+            // What's no longer the installed version or the one before goes from storage.
+            foreach (string? blob in (string?[])[older, goingBack ? fromBlob : null])
+            {
+                if (blob is not null && blob != row.PackageBlob && blob != row.PreviousPackageBlob)
+                {
+                    await DeleteQuietlyAsync(blob);
+                }
+            }
+
+            logger.LogInformation("Plugin {Key}: every server is on {To}", row.Key, to);
+            return row;
+        }
+
+        // A server couldn't switch: every server goes back to the version before, with the table as it was.
+        logger.LogWarning("Plugin {Key}: {To} goes back to {From} on every server: {Why}", row.Key, to, from, failure);
+        row.Restore(before);
+        if (!goingBack)
+        {
+            row.Hold(to, failure);
+        }
+
+        rollout.End(PluginRolloutStages.WentBack, failure);
+        await SaveAsync(row, isNew: false, none, installedFrom: fromFolder, rollout: rollout);
+        if (switched && runtime.Find(row.Key) is { } taken)
+        {
+            LoadedPlugin? back = null;
+            if (row.State == PluginState.Enabled)
+            {
+                try
+                {
+                    back = await LoadPreparedAsync(row, none);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Plugin {Key}: this server couldn't go back to {From}; it's tried again shortly", row.Key, from);
+                }
+            }
+
+            // The version gone back from stops here whatever: the table no longer names it.
+            if (back is not null)
+            {
+                runtime.Activate(back);
+            }
+            else
+            {
+                runtime.Deactivate(taken);
+            }
+
+            await ReleaseAsync(taken);
+        }
+
+        changes.Notify();
+        if (!goingBack)
+        {
+            await DeleteQuietlyAsync(target.Blob);
+        }
+
+        throw new PluginRolloutException(goingBack
+            ? $"'{row.Name}' went back to {to} and returned to {from}, on every server: {failure}"
+            : $"'{row.Name}' {to} was installed and went back to {from}, on every server: {failure}", wentBack: true);
+    }
+
+    /// <summary>
+    /// Switches this server to the version it loaded: in place of the one running, or, for a plugin meant to run that
+    /// isn't running here (failed, or not loaded yet), by itself. False when the plugin is disabled, or doesn't run here.
+    /// The one that ran stays loaded for the caller to let go.
+    /// </summary>
+    private bool SwitchHere(PluginInstallation row, LoadedPlugin? next, LoadedPlugin? running)
+    {
+        if (next is null || (running is null && row.State is not (PluginState.Enabled or PluginState.Failed)))
+        {
+            return false;
+        }
+
+        runtime.Activate(next); // replaces the running version in one step
+        row.State = PluginState.Enabled;
+        return true;
+    }
+
+    /// <summary>Null while the table names <paramref name="version"/> as it was switched to; else what changed.</summary>
+    private async Task<string?> StillNamesAsync(PluginInstallation switched, string version)
+    {
+        try
+        {
+            PluginInstallation? now = await FindAsync(switched.Key, CancellationToken.None);
+            if (now is null || now.Version != version)
+            {
+                return $"the table no longer names {version}.";
+            }
+
+            return now.State != switched.State ? $"it's {now.State.ToString().ToLowerInvariant()} on a server: {Sentence(now.LastError ?? "no reason given")}" : null;
+        }
+        catch (Exception ex)
+        {
+            return $"the table couldn't be read: {Sentence(ex.Message)}";
+        }
+    }
+
+    /// <summary>
+    /// Whether the new version brings migrations the installed one doesn't have, by their names in each version's own
+    /// code (not what the database lacks now, which an earlier try may have applied). The installed version is loaded to
+    /// read them when it isn't running here; when it can't be, a new version with any migration counts as adding them.
+    /// </summary>
+    private async Task<bool> AddsMigrationsAsync(PluginInstallation row, LoadedPlugin next, LoadedPlugin? running)
+    {
+        HashSet<string> added = await MigrationsOfAsync(next);
+        if (added.Count == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (running is not null)
+            {
+                added.ExceptWith(await MigrationsOfAsync(running));
+                return added.Count > 0;
+            }
+
+            string folder = await LocalFolderAsync(row, CancellationToken.None);
+            LoadedPlugin installed = Load(PluginManifest.Load(folder), folder);
+            try
+            {
+                added.ExceptWith(await MigrationsOfAsync(installed));
+            }
+            finally
+            {
+                await ReleaseAsync(installed);
+            }
+
+            return added.Count > 0;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Plugin {Key}: the installed version's migrations couldn't be read; the new one's count as new", row.Key);
+            return true;
+        }
+    }
+
+    /// <summary>Every migration a plugin's version carries, by context and name.</summary>
+    private static async Task<HashSet<string>> MigrationsOfAsync(LoadedPlugin plugin)
+    {
+        HashSet<string> names = new(StringComparer.Ordinal);
+        await using AsyncServiceScope scope = plugin.CreateScope();
+        foreach (Type contextType in plugin.Registrations.DbContexts)
+        {
+            var db = (DbContext)scope.ServiceProvider.GetRequiredService(contextType);
+            names.UnionWith(db.Database.GetMigrations().Select(m => $"{contextType.FullName}/{m}"));
+        }
+
+        return names;
+    }
+
+    /// <summary>This server's own answer, for the record; a failure to write it changes nothing.</summary>
+    private async Task AnswerQuietlyAsync(Guid rolloutId, string stage)
+    {
+        try
+        {
+            await rollouts.AnswerAsync(rolloutId, stage, null, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "This server's answer to a rollout couldn't be recorded");
+        }
+    }
+
+    private async Task DeleteQuietlyAsync(string? blob)
+    {
+        try
+        {
+            await packages.DeleteAsync(blob, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Package {Blob} couldn't be removed from storage", blob);
+        }
+    }
+
+    /// <summary>
+    /// Waits for the other servers seen as the stage starts to answer it: null when all did it, else why not (the first
+    /// that couldn't, and what it said, or those that didn't answer in time). A server stops being waited for once its
+    /// row is gone (it stopped) or it's gone quiet, its own heartbeat stopped (it's gone). The database is read again
+    /// after a failed read, until the time's up.
+    /// </summary>
+    private async Task<string?> WaitForOthersAsync(PluginRollout rollout, string stage)
+    {
+        TimeSpan patience = rollouts.Patience;
+        DateTime until = DateTime.UtcNow + patience;
+        string what = stage == PluginRolloutStages.Trying ? "load" : "switch to";
+        HashSet<Guid>? expected = null;
+        string? unread = null;
+        while (true)
+        {
+            try
+            {
+                List<PluginServer> seen = await rollouts.OthersAsync(CancellationToken.None);
+                expected ??= seen.Select(s => s.Id).ToHashSet();
+                List<PluginRolloutAnswer> answers = await rollouts.AnswersAsync(rollout.Id, stage, CancellationToken.None);
+                if (answers.FirstOrDefault(a => a.Error is not null && a.ServerId != self.Id) is { } refused)
+                {
+                    return $"server '{refused.ServerName}' couldn't {what} it: {Sentence(refused.Error!)}";
+                }
+
+                List<PluginServer> waiting = seen.Where(s => expected.Contains(s.Id) && answers.All(a => a.ServerId != s.Id)).ToList();
+                if (waiting.Count == 0)
+                {
+                    return null;
+                }
+
+                unread = null;
+                if (DateTime.UtcNow >= until)
+                {
+                    string names = string.Join(", ", waiting.Select(s => $"'{s.Name}'"));
+                    return $"{(waiting.Count == 1 ? "server" : "servers")} {names} didn't answer within {patience.TotalSeconds:0} seconds.";
+                }
+            }
+            catch (Exception ex)
+            {
+                unread = ex.Message;
+                if (DateTime.UtcNow >= until)
+                {
+                    return $"the servers' answers couldn't be read: {Sentence(unread)}";
+                }
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(500));
+        }
+    }
+
+    /// <summary>Ended rollouts this server has brought itself in line with: once each, then its regular round does it.</summary>
+    private readonly ConcurrentDictionary<Guid, bool> _caughtUp = new();
+
+    /// <summary>
+    /// Answers the rollouts other servers started: tries the version they're moving to (loads it and lets it go), or
+    /// switches to it once the table names it, and says whether it could; and once a rollout ends, brings this server in
+    /// line with the table at once (one that went back). Run by the reconciler every few seconds.
+    /// </summary>
+    public async Task AnswerRolloutsAsync(CancellationToken cancellationToken = default)
+    {
+        (List<PluginRollout> open, List<PluginRollout> ended) = await rollouts.ForThisServerAsync(cancellationToken);
+        foreach (PluginRollout rollout in open)
+        {
+            string? error = null;
+            try
+            {
+                if (rollout.Stage == PluginRolloutStages.Trying)
+                {
+                    await TryHereAsync(rollout, cancellationToken);
+                }
+                else
+                {
+                    await SwitchHereAsync(rollout.PluginKey, rollout, cancellationToken);
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                error = ex.Message;
+                logger.LogWarning(ex, "Plugin {Key} {Version}: this server couldn't {What} it", rollout.PluginKey, rollout.Version,
+                    rollout.Stage == PluginRolloutStages.Trying ? "load" : "switch to");
+            }
+
+            await rollouts.AnswerAsync(rollout.Id, rollout.Stage, error, cancellationToken);
+        }
+
+        foreach (PluginRollout rollout in ended.Where(r => !_caughtUp.ContainsKey(r.Id)).DistinctBy(r => r.PluginKey))
+        {
+            try
+            {
+                await SwitchHereAsync(rollout.PluginKey, null, cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                logger.LogDebug(ex, "Plugin {Key} couldn't be brought in line here yet; its round tries again", rollout.PluginKey);
+            }
+
+            foreach (PluginRollout same in ended.Where(r => r.PluginKey == rollout.PluginKey))
+            {
+                _caughtUp.TryAdd(same.Id, true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Loads a rollout's version here and lets it go again, without running it: from its package, checked against its
+    /// hash, against this server's assemblies, modules, enabled plugins and the host's checks. Nothing to try when the
+    /// plugin is gone, or this server is in safe mode.
+    /// </summary>
+    private async Task TryHereAsync(PluginRollout rollout, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (await FindAsync(rollout.PluginKey, cancellationToken) is not { } row || HeldBack(row.IsSystem) || rollout.PackageBlob is null)
+            {
+                return;
+            }
+
+            string folder = await packages.FetchAsync(rollout.PluginKey, rollout.Version, rollout.PackageHash, rollout.PackageBlob, cancellationToken);
+            PluginManifest manifest = PluginManifest.Load(folder);
+            if (manifest.Key != rollout.PluginKey || manifest.Version != rollout.Version)
+            {
+                throw new PluginException($"Its package is '{manifest.Key}' {manifest.Version}, not '{rollout.PluginKey}' {rollout.Version}.");
+            }
+
+            EnsureFits(folder, manifest);
+            CheckRequirements(manifest);
+            PluginInstallChecks.AsAnotherServers(() => CheckSettings(manifest));
+            await ReleaseAsync(Load(manifest, folder));
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Brings one plugin here in line with the table: the version it names, loaded and prepared, in place of the one
+    /// running, when it's enabled; stopped when it isn't. Nothing in safe mode, for a plugin safe mode holds back. For
+    /// a rollout's switch, a table that marks its version failed (this server or another couldn't load it) is a failure
+    /// to switch, not a plugin to stop.
+    /// </summary>
+    private async Task SwitchHereAsync(string key, PluginRollout? switching, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            PluginInstallation? row = await FindAsync(key, cancellationToken);
+            LoadedPlugin? running = runtime.Find(key);
+            if (row is not null && HeldBack(row.IsSystem))
+            {
+                return;
+            }
+
+            if (switching is not null && row is { State: PluginState.Failed } && row.Version == switching.Version)
+            {
+                throw new PluginException(row.LastError ?? $"{key} {row.Version} failed.");
+            }
+
+            if (row is not { State: PluginState.Enabled })
+            {
+                if (running is not null)
+                {
+                    runtime.Deactivate(running);
+                    await ReleaseAsync(running);
+                }
+
+                return;
+            }
+
+            if (running?.Manifest.Version == row.Version)
+            {
+                return;
+            }
+
+            LoadedPlugin next = await LoadPreparedAsync(row, cancellationToken);
+            runtime.Activate(next);
+            if (running is not null)
+            {
+                await ReleaseAsync(running);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>A message as the end of a sentence: with its full stop.</summary>
+    private static string Sentence(string text)
+    {
+        string trimmed = text.Trim();
+        return trimmed.Length == 0 ? "no reason given." : trimmed[^1] is '.' or '!' or '?' ? trimmed : trimmed + ".";
+    }
+
     public async Task UninstallAsync(string key, CancellationToken cancellationToken = default)
     {
+        await using IAsyncDisposable turn = await TakeRolloutTurnAsync(cancellationToken);
         PluginInstallation row = await FindAsync(key, cancellationToken) ?? throw new PluginException($"Plugin '{key}' is not installed.");
         if (row.IsSystem)
         {
             throw new PluginException($"'{row.Name}' is a system plugin. It can be disabled but not uninstalled.");
         }
 
-        await DisableAsync(key, cancellationToken);
+        await DisableHereAsync(key, cancellationToken);
 
         await _gate.WaitAsync(cancellationToken);
         try
@@ -441,6 +1104,7 @@ public sealed class PluginManager(
 
             changes.Notify();
             await packages.DeleteAsync(row.PackageBlob, cancellationToken);
+            await packages.DeleteAsync(row.PreviousPackageBlob, cancellationToken);
             // The plugin's schema and data are kept for the retention period; purge is a separate step.
         }
         finally
@@ -587,7 +1251,7 @@ public sealed class PluginManager(
             // until a version that fits is installed, and the plugins page says what to do.
             row.State = PluginState.Failed;
             row.LastError = refused.Message;
-            await SaveAsync(row, isNew: false, cancellationToken);
+            await NoteAsync(row, cancellationToken, state: true);
             throw new PluginHeldException(refused.Message);
         }
 
@@ -623,7 +1287,7 @@ public sealed class PluginManager(
                 {
                     row.InstallPath = folder;
                     row.LastError = storageBack ? null : row.LastError;
-                    await SaveAsync(row, isNew: false, cancellationToken);
+                    await NoteAsync(row, cancellationToken);
                 }
 
                 return folder;
@@ -632,7 +1296,7 @@ public sealed class PluginManager(
             {
                 row.State = PluginState.Failed;
                 row.LastError = ex.Message;
-                await SaveAsync(row, isNew: false, cancellationToken);
+                await NoteAsync(row, cancellationToken, state: true);
                 throw;
             }
             catch (PluginPackageException ex)
@@ -642,7 +1306,7 @@ public sealed class PluginManager(
                 if (row.LastError != ex.Message)
                 {
                     row.LastError = ex.Message;
-                    await SaveAsync(row, isNew: false, cancellationToken);
+                    await NoteAsync(row, cancellationToken);
                 }
 
                 throw;
@@ -849,10 +1513,11 @@ public sealed class PluginManager(
     }
 
     /// <summary>
-    /// Saves a plugin's row; given the folder it was installed from, its manifest and messages too, in the same save
-    /// (<see cref="PluginManifestRecord"/>).
+    /// Saves a plugin's row; given the folder it was installed from, its manifest and messages too, and given a rollout,
+    /// its stage, in the same save (<see cref="PluginManifestRecord"/>).
     /// </summary>
-    private async Task SaveAsync(PluginInstallation row, bool isNew, CancellationToken cancellationToken, string? installedFrom = null)
+    private async Task SaveAsync(PluginInstallation row, bool isNew, CancellationToken cancellationToken, string? installedFrom = null,
+        PluginRollout? rollout = null)
     {
         row.UpdatedAt = DateTime.UtcNow;
         await using AsyncServiceScope scope = scopes.CreateAsyncScope();
@@ -871,7 +1536,35 @@ public sealed class PluginManager(
             await RecordAsync(db, PluginManifestFiles.FromFolder(installedFrom), cancellationToken);
         }
 
+        if (rollout is not null)
+        {
+            db.PluginRollouts.Update(rollout);
+        }
+
         await db.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes what this server found about the version it loads (its folder, its last error, and with
+    /// <paramref name="state"/> that it failed) only while the row still names that version: a rollout another server
+    /// runs may have moved the row on meanwhile, and a whole row written from an older read would undo it.
+    /// </summary>
+    private async Task NoteAsync(PluginInstallation row, CancellationToken cancellationToken, bool state = false)
+    {
+        row.UpdatedAt = DateTime.UtcNow;
+        await using AsyncServiceScope scope = scopes.CreateAsyncScope();
+        IPluginsDbContext db = scope.ServiceProvider.GetRequiredService<IPluginsDbContext>();
+        IQueryable<PluginInstallation> same = db.Plugins.Where(p => p.Key == row.Key && p.Version == row.Version);
+        if (state)
+        {
+            await same.ExecuteUpdateAsync(p => p.SetProperty(x => x.InstallPath, row.InstallPath).SetProperty(x => x.LastError, row.LastError)
+                .SetProperty(x => x.State, row.State).SetProperty(x => x.UpdatedAt, row.UpdatedAt), cancellationToken);
+        }
+        else
+        {
+            await same.ExecuteUpdateAsync(p => p.SetProperty(x => x.InstallPath, row.InstallPath).SetProperty(x => x.LastError, row.LastError)
+                .SetProperty(x => x.UpdatedAt, row.UpdatedAt), cancellationToken);
+        }
     }
 
     private static async Task RecordAsync(IPluginsDbContext db, PluginManifestFiles files, CancellationToken cancellationToken)

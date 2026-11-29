@@ -66,15 +66,20 @@ public class MyDbContext(DbContextOptions<MyDbContext> options) : AbpDbContext<M
 
 | Table | Holds |
 |---|---|
-| `plugins` | one row per installed plugin: key, name, version, state, whether it's a system plugin, its folder, its package's hash and name in storage, what its signature showed, the last error |
+| `plugins` | one row per installed plugin: key, name, version, state, whether it's a system plugin, its folder, its package's hash and name in storage, what its signature showed, the last error; the version before its last upgrade and that version's package, whether the upgrade migrated; a version that didn't stay, and why |
 | `plugin_publishers` | the publishers the site's admins trust: key ID, name, public key, who added it and when |
 | `plugin_trust` | the admins' switch for unsigned plugins, one row |
 | `plugin_files` | each plugin's files as last saved: name, size, SHA-256 |
 | `plugin_manifests` | each plugin's manifest and texts as installed, kept after it's removed while its data stays |
 | `plugin_settings` | plugins' settings by key, as `jsonb` |
+| `plugin_servers` | the servers running the host: an ID for each one's life, its name, when it started and was last seen |
+| `plugin_rollouts` | each upgrade and going back: the plugin, from and to which version, its package, the server that started it, where it got to and why it stopped |
+| `plugin_rollout_answers` | each server's answer to each stage of a rollout: done, or what stopped it |
 
 Your migrations make them, as they make your own tables: `dotnet ef migrations add AbpPlugin010` after adding the
-mapping. The sample's `Migrations` folder holds just that. On each new version, add a migration the same way.
+mapping. The sample's `Migrations` folder holds just that. On each new version, add a migration the same way. The
+context needn't declare `PluginServers`, `PluginRollouts` and `PluginRolloutAnswers`: `IPluginsDbContext` reaches them
+through `Set<T>()`.
 
 The host's tables, the plugins' schemas and the start and migration locks all use the database
 `ConnectionStrings:Default` names. Plugins' tables must be on that database, so a plugin's call can commit with the
@@ -184,7 +189,10 @@ What operators set in configuration (`appsettings.json`, or the environment with
 | `PluginHost:ReleaseKeys` | none | release keys this server trusts beside the application's built-in ones: an array of public keys, PEM or base64 (`PluginHost__ReleaseKeys__0`). A private key here is ignored, with an error in the log |
 | `PluginHost:AllowUnsignedSystem` | false | system plugins load, and packages under the application's own publishers go in, without a release key's signature: for a developer's machine, or an image its operator built |
 | `PluginHost:AdminsMayAllowUnsigned` | false | whether the site's admins may allow unsigned plugins, and plugins signed by keys the site doesn't know. While it's off, their switch can't be turned on, and one turned on before counts as off |
-| `PluginHost:ReconcileSeconds` | 15 | how often each server brings its plugins in line with the plugins table; at least 5 |
+| `PluginHost:ReconcileSeconds` | 15 | how often each server brings its plugins in line with the plugins table, and says it's there; at least 5. A server not seen for three rounds (at least 45 seconds) isn't waited for |
+| `PluginHost:AnswerSeconds` | 2 | how often each server answers the rollouts other servers started; at least 1 |
+| `PluginHost:RolloutSeconds` | 120 | how long the server running an upgrade or a going back waits for the others' answer to each stage; at least 10 |
+| `PluginHost:ServerName` | the machine's name | the server's name in rollouts' messages: give each server of a site its own |
 | `Plugins:{publisher}:{app}` | none | a plugin's own configuration, which it reads as `IConfiguration` (`Plugins__acme__ratings__ApiUrl` for `acme.ratings`) |
 
 `AbpClusterOptions.KeyPrefix` (AbpCluster's) goes before the names of the locks the host takes. Keep it the same on
@@ -228,7 +236,9 @@ The host has no HTTP API of its own. Map these to your routes, for your admins o
 |---|---|
 | `PluginManager.ListAsync`, `FindAsync(key)` | the installed plugins' rows |
 | `PluginManager.InstallAsync(path)` | installs a plugin from a folder or a zipped package |
-| `PluginManager.UpgradeAsync(key, path)` | upgrades an installed plugin to a newer version; a disabled one stays disabled, its files and schema upgraded |
+| `PluginManager.UpgradeAsync(key, path)` | upgrades an installed plugin to a newer version, on every server or none (below); a disabled one stays disabled, its files and schema upgraded. The version before is kept, to go back to, until the next upgrade |
+| `PluginManager.GoBackAsync(key, evenIfMigrated, reason)` | goes back to the version kept from the last upgrade, on every server or none, and holds the version gone back from. Refused when that version migrated the plugin's tables as it came in, unless `evenIfMigrated` |
+| `PluginManager.RolloutsAsync(key)` | the plugin's upgrades and goings back, newest first: where each got to, and why it stopped |
 | `PluginManager.DisableAsync(key)`, `EnableAsync(key)` | stops and unloads a plugin, or loads it again |
 | `PluginManager.UninstallAsync(key)` | removes a plugin: its row and package go; its schema and data, its settings and files, and its recorded manifest (marked removed) stay. System plugins can be disabled, not removed |
 | `PluginTrust.PublishersAsync`, `AddPublisherAsync(name, publicKey, by)`, `RemovePublisherAsync(keyId)` | the publishers the site trusts |
@@ -236,7 +246,35 @@ The host has no HTTP API of its own. Map these to your routes, for your admins o
 
 A refusal is a `PluginException` whose message says what to change: answer it as a 400 with that message. An install
 whose plugin then fails to start isn't refused: its row comes back `Failed`, with the reason in `LastError`. An upgrade
-whose new version fails to migrate or seed throws, and the installed version keeps running.
+whose new version a server can't load, or that fails to migrate or seed, throws `PluginRolloutException`, and the
+installed version keeps running everywhere; one a server can't switch to once others have throws it too
+(`WentBack`), with every server back on the version before. Either way the row's `HeldVersion` and `HeldReason` name
+it. Going back past a migration throws `PluginMigratedException`: offer the admin to go back anyway.
+
+### Upgrades: every server or none
+
+An upgrade (and going back) takes the site's rollout lock, one at a time, and moves every server seen as each stage
+starts. Enabling, disabling and removing a plugin, and a server's start, take the same lock, so none of them writes a
+plugin's row while a rollout does: they wait for one under way. Each server says it's there on a loop of its own, so a
+server busy loading or migrating is still waited for; one that stops (its row goes) or goes quiet isn't. Times are the
+database's, not each server's.
+
+1. **Trying.** The server running it loads the new version; every other server fetches its package, checks it against
+   its own assemblies, modules, enabled plugins and the host's checks, loads it and lets it go again, and answers. A
+   server that can't, or doesn't answer within `PluginHost:RolloutSeconds`, refuses it: no server switched, the new
+   package goes from storage, and the version is held.
+2. **Switching.** The server running it migrates and seeds the new version, switches to it, and writes the table,
+   which keeps the version before. Every other server that runs the plugin switches at once and answers. One that
+   can't, or a table that marks the version failed meanwhile, sends every server back to the version before, with the
+   table as it was, and the version is held. Whether the upgrade migrated is told by the migrations' names in each
+   version's code, not by what the database lacks, so a second try of a version that migrated still says so.
+
+The version before stays in storage until the next upgrade succeeds. Going back to it holds the version gone back
+from and drops the one before (there's nothing older to go back to). A held version isn't one a host takes by itself
+(the host's own automatic updates); an admin may still install it, which clears the hold. Going back works in safe
+mode, where it changes the table only, so a site a new version broke can go back before it starts normally. The data
+stays as the newer version left it: no migration is undone. Going back is checked against the site's trust as a new
+version is: a key the admins removed since, or unsigned packages turned off, refuse it.
 
 The sample's `SampleAdmin.cs` maps them under `/admin`, with the package as the request's body, each call in a
 unit of work of its own that isn't transactional (installing migrates the plugin, which needs connections of its own).
@@ -262,7 +300,9 @@ context.Services.Replace(ServiceDescriptor.Singleton<IPluginJobSlots, MyJobSlots
 | `IPluginChanges` | open pages should reload when plugins change | nobody is told |
 | `IPluginJobSlots` | you run several servers | `OneServerPluginJobSlots`: claimed in this server's memory |
 
-`IPluginInstallCheck.Check(manifest, enabled)` runs when a plugin is installed, upgraded or enabled, against the
+`IPluginInstallCheck.Check(manifest, enabled)` runs when a plugin is installed, upgraded or enabled, and on every
+server as it tries a version another server is rolling out (then `PluginInstallChecks.ForAnotherServer` is true: a
+check that's the site's decision, made where the rollout started, may let it through), against the
 plugins enabled already, and throws a `PluginException` saying what to change. `IPluginChanges.Notify` runs after each
 install, enable, disable, upgrade and removal.
 
@@ -350,6 +390,9 @@ Run as many servers as you like on one database and one blob store:
 
 - Each server brings its plugins in line with the plugins table: what another server installed, upgraded, disabled or
   removed happens here too, and what couldn't load (storage out of reach) is tried again.
+- An upgrade moves every server or none ([above](#upgrades-every-server-or-none)): each server says it's there every
+  round, and answers rollouts within seconds. Give each server its own `PluginHost:ServerName`, so a refusal names
+  the one that couldn't.
 - One server at a time installs system plugins at start, and migrates and seeds a given plugin; the others wait, then
   find it done.
 - A recurring job never overlaps itself, on any server, and each occurrence is claimed through `IPluginJobSlots`.

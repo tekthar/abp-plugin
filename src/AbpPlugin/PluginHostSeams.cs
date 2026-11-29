@@ -28,6 +28,34 @@ public interface IPluginInstallCheck
     void Check(PluginManifest manifest, IEnumerable<PluginManifest> enabled);
 }
 
+/// <summary>
+/// What a host's check (<see cref="IPluginInstallCheck"/>) is asked for. While this server tries a version for a rollout
+/// another server started, <see cref="ForAnotherServer"/> is true: the server that started it ran the checks that are the
+/// site's decision (an advisory, an update policy, an admin's consent to go past one), so a check of that kind may let
+/// it through, and keep only what's about this server.
+/// </summary>
+public static class PluginInstallChecks
+{
+    private static readonly AsyncLocal<bool> Trying = new();
+
+    public static bool ForAnotherServer => Trying.Value;
+
+    /// <summary>Runs <paramref name="check"/> as this server's try for another server's rollout.</summary>
+    internal static void AsAnotherServers(Action check)
+    {
+        bool before = Trying.Value;
+        Trying.Value = true;
+        try
+        {
+            check();
+        }
+        finally
+        {
+            Trying.Value = before;
+        }
+    }
+}
+
 /// <summary>Tells the host application that plugins changed (installed, enabled, disabled, upgraded or removed), so open pages reload them.</summary>
 public interface IPluginChanges
 {

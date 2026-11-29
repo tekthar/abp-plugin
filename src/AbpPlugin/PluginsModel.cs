@@ -6,7 +6,7 @@ namespace AbpPlugin.Hosting;
 
 /// <summary>
 /// The plugin host's tables: installations, publishers' keys, the trust switch, plugins' files, manifests as
-/// installed and plugins' settings. A host application's context implements this and calls
+/// installed, plugins' settings, and the servers and their rollouts. A host application's context implements this and calls
 /// <see cref="PluginsModel.ConfigurePlugins"/>, replacing it (<c>ReplaceDbContext</c>), as AbpWorkflow's
 /// <c>IWorkflowsDbContext</c> is replaced; the tables then are in that context's schema and migrations.
 /// </summary>
@@ -24,6 +24,14 @@ public interface IPluginsDbContext : IEfCoreDbContext
     DbSet<PluginManifestRecord> PluginManifests { get; }
 
     DbSet<PluginSettingRecord> PluginSettings { get; }
+
+    /// <summary>The servers running the host, seen lately (a context needn't declare it: <see cref="IEfCoreDbContext.Set{TEntity}"/>).</summary>
+    DbSet<PluginServer> PluginServers => Set<PluginServer>();
+
+    /// <summary>Upgrades and goings back, every server or none.</summary>
+    DbSet<PluginRollout> PluginRollouts => Set<PluginRollout>();
+
+    DbSet<PluginRolloutAnswer> PluginRolloutAnswers => Set<PluginRolloutAnswer>();
 }
 
 /// <summary>How the plugin host's tables are mapped: in the host context's default schema, by these names.</summary>
@@ -87,6 +95,41 @@ public static class PluginsModel
             b.Property(p => p.InstallPath).HasMaxLength(1024).IsRequired();
             b.Property(p => p.PackageHash).HasMaxLength(64);
             b.Property(p => p.PackageBlob).HasMaxLength(300);
+            b.Property(p => p.PreviousVersion).HasMaxLength(32);
+            b.Property(p => p.PreviousPackageHash).HasMaxLength(64);
+            b.Property(p => p.PreviousPackageBlob).HasMaxLength(300);
+            b.Property(p => p.HeldVersion).HasMaxLength(32);
+            b.Property(p => p.HeldReason).HasMaxLength(2000);
+            b.Ignore(p => p.CanGoBack);
+        });
+        builder.Entity<PluginServer>(b =>
+        {
+            b.ToTable("plugin_servers");
+            b.HasKey(s => s.Id);
+            b.Property(s => s.Id).ValueGeneratedNever();
+            b.Property(s => s.Name).HasMaxLength(200).IsRequired();
+        });
+        builder.Entity<PluginRollout>(b =>
+        {
+            b.ToTable("plugin_rollouts");
+            b.HasKey(r => r.Id);
+            b.Property(r => r.Id).ValueGeneratedNever();
+            b.Property(r => r.PluginKey).HasMaxLength(129).IsRequired();
+            b.Property(r => r.FromVersion).HasMaxLength(32).IsRequired();
+            b.Property(r => r.Version).HasMaxLength(32).IsRequired();
+            b.Property(r => r.PackageHash).HasMaxLength(64);
+            b.Property(r => r.PackageBlob).HasMaxLength(300);
+            b.Property(r => r.Stage).HasMaxLength(16).IsRequired();
+            b.Property(r => r.Error).HasMaxLength(2000);
+            b.HasIndex(r => new { r.PluginKey, r.StartedAt });
+        });
+        builder.Entity<PluginRolloutAnswer>(b =>
+        {
+            b.ToTable("plugin_rollout_answers");
+            b.HasKey(a => new { a.RolloutId, a.ServerId, a.Stage });
+            b.Property(a => a.Stage).HasMaxLength(16);
+            b.Property(a => a.ServerName).HasMaxLength(200).IsRequired();
+            b.Property(a => a.Error).HasMaxLength(2000);
         });
     }
 }

@@ -31,6 +31,9 @@ removed while the application keeps running. A plugin isn't an ABP module: it sa
 - **Upgrade, disable, enable, remove.** An upgrade loads the new version beside the old one, migrates, and swaps it in
   one step: calls in flight finish on the old version. Disabling stops new calls, waits for running ones and unloads
   the code; `PluginRuntime.GetUnloadReport` shows whether it was collected. Removing a plugin keeps its schema and data.
+- **Every server or none, and going back.** Every server tries a new version before any switches to it; one that can't
+  load it, or can't switch, keeps or sends every server back on the version before, and the version is held. The
+  version upgraded from is kept, and an admin can go back to it.
 - **Signed packages.** ECDSA P-256 over a digest of every file. A site trusts release keys (from its configuration, or
   built into the application) and publishers' keys its admins add. A package whose files changed after signing never
   goes in, and an upgrade must come from the plugin's own signer. Unsigned packages go in only where the server's

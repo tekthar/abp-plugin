@@ -4,7 +4,9 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using AbpPlugin.Packaging;
 using AbpPlugin.SampleHost;
+using AbpPlugin.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 
 namespace AbpPlugin.Host.Tests;
@@ -195,12 +197,26 @@ public sealed class SampleHost : IAsyncDisposable
     private readonly WebApplicationFactory<Program> _factory;
     private readonly string _data = Directory.CreateTempSubdirectory("abp-plugin-host-").FullName;
 
+    private readonly bool _ownsDatabase;
+
     /// <param name="countersignerRoot">A countersigning authority's root the host trusts (PEM), or none.</param>
-    public SampleHost(string? countersignerRoot = null)
+    /// <param name="sameSiteAs">Another server of the same site: this one runs on its database and its blob store.</param>
+    /// <param name="cantLoad">A plugin's version this server can't take ("key@version"), as an older server can't.</param>
+    /// <param name="name">The server's name, as rollouts say it.</param>
+    public SampleHost(string? countersignerRoot = null, SampleHost? sameSiteAs = null, string? cantLoad = null, string? name = null)
     {
-        Database = "abp_plugin_host_" + Guid.NewGuid().ToString("N")[..12];
+        _ownsDatabase = sameSiteAs is null;
+        Database = sameSiteAs?.Database ?? "abp_plugin_host_" + Guid.NewGuid().ToString("N")[..12];
+        BlobRoot = sameSiteAs?.BlobRoot ?? Path.Combine(_data, "blobs");
         Environment.SetEnvironmentVariable("ConnectionStrings__Default", $"{Server};Database={Database}");
         Environment.SetEnvironmentVariable("Sample__DataRoot", _data);
+        Environment.SetEnvironmentVariable("Sample__BlobRoot", BlobRoot);
+        Environment.SetEnvironmentVariable("Sample__CantLoad", cantLoad ?? "");
+        Environment.SetEnvironmentVariable("PluginHost__ServerName", name ?? "");
+        // Rounds and waits short enough for a test: a second server finds what the first installed within seconds.
+        Environment.SetEnvironmentVariable("PluginHost__ReconcileSeconds", "5");
+        Environment.SetEnvironmentVariable("PluginHost__AnswerSeconds", "1");
+        Environment.SetEnvironmentVariable("PluginHost__RolloutSeconds", "20");
         // The operator's word that admins may allow unsigned plugins, which the sample's settings leave off.
         Environment.SetEnvironmentVariable("PluginHost__AdminsMayAllowUnsigned", "true");
         // Every host sets it, so one host's root isn't left for the next.
@@ -212,7 +228,43 @@ public sealed class SampleHost : IAsyncDisposable
 
     public string Database { get; }
 
+    /// <summary>Where the site's packages and plugins' files are kept, which its servers share.</summary>
+    public string BlobRoot { get; }
+
     public HttpClient Client { get; }
+
+    /// <summary>The version of a plugin running on this server, or null.</summary>
+    public string? Running(string key) => Services.GetRequiredService<PluginRuntime>().Find(key)?.Manifest.Version;
+
+    /// <summary>Runs one statement on the site's database (a test standing in for another server).</summary>
+    public async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
+    {
+        await using NpgsqlConnection connection = new($"{Server};Database={Database}");
+        await connection.OpenAsync();
+        await using NpgsqlCommand command = new(sql, connection);
+        foreach ((string name, object value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        await command.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>Runs one query on the site's database, for the first column of its rows.</summary>
+    public async Task<List<object>> QueryAsync(string sql)
+    {
+        await using NpgsqlConnection connection = new($"{Server};Database={Database}");
+        await connection.OpenAsync();
+        await using NpgsqlCommand command = new(sql, connection);
+        await using NpgsqlDataReader reader = await command.ExecuteReaderAsync();
+        List<object> values = [];
+        while (await reader.ReadAsync())
+        {
+            values.Add(reader.GetValue(0));
+        }
+
+        return values;
+    }
 
     public IServiceProvider Services => _factory.Services;
 
@@ -265,8 +317,9 @@ public sealed class SampleHost : IAsyncDisposable
         Client.Dispose();
         await _factory.DisposeAsync();
         NpgsqlConnection.ClearAllPools();
-        await using (NpgsqlConnection connection = new($"{Server};Database=postgres"))
+        if (_ownsDatabase)
         {
+            await using NpgsqlConnection connection = new($"{Server};Database=postgres");
             await connection.OpenAsync();
             await using NpgsqlCommand drop = new($"drop database if exists {Database} with (force)", connection);
             await drop.ExecuteNonQueryAsync();

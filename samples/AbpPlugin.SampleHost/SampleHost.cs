@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using AbpPlugin.Hosting;
+using AbpPlugin.Packaging;
 using AbpPlugin.Web;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.EntityFrameworkCore;
@@ -18,7 +19,8 @@ namespace AbpPlugin.SampleHost;
 
 /// <summary>
 /// The plugin host's module and ABP's: all a host needs. The sample's context holds the host's tables; packages and
-/// plugins' files are on disk under its data folder (<c>Sample:DataRoot</c>); a request names its account in a header,
+/// plugins' files are on disk under its data folder (<c>Sample:DataRoot</c>), or where <c>Sample:BlobRoot</c> says, which
+/// a site's servers share; a request names its account in a header,
 /// standing in for an application's own sign-in; the host's defaults do the rest. Plugins' web parts are served at
 /// /plugins-web/, and their remotes listed for a signed-in person (AbpPlugin.Web).
 /// </summary>
@@ -30,12 +32,18 @@ public class SampleHostModule : AbpModule
         string data = SampleData.Root(context.Services.GetConfiguration());
         context.Services.AddAbpDbContext<SampleDbContext>(options => options.ReplaceDbContext<IPluginsDbContext>());
         Configure<AbpDbContextOptions>(options => options.UseNpgsql());
+        string blobs = context.Services.GetConfiguration()["Sample:BlobRoot"] is { Length: > 0 } shared ? shared : Path.Combine(data, "blobs");
         Configure<AbpBlobStoringOptions>(options => options.Containers.ConfigureDefault(container =>
-            container.UseFileSystem(fileSystem => fileSystem.BasePath = Path.Combine(data, "blobs"))));
+            container.UseFileSystem(fileSystem => fileSystem.BasePath = blobs)));
         Configure<PluginHostOptions>(options => options.PluginsRoot = Path.Combine(data, "plugins"));
         context.Services.AddAuthentication(SampleAccount.Scheme).AddScheme<AuthenticationSchemeOptions, SampleAccount>(SampleAccount.Scheme, null);
         context.Services.AddAuthorization();
         context.Services.AddSingleton<IPluginWebSections, SampleWebSections>();
+        // For the host tests: a server that can't take one version of a plugin ("key@version"), as an older server can't.
+        if (context.Services.GetConfiguration()["Sample:CantLoad"] is { Length: > 0 } cantLoad)
+        {
+            context.Services.AddSingleton<IPluginInstallCheck>(new SampleCantLoad(cantLoad));
+        }
     }
 
     public override void OnApplicationInitialization(ApplicationInitializationContext context)
@@ -58,6 +66,18 @@ public class SampleHostModule : AbpModule
                 return Results.Redirect("/");
             });
         });
+    }
+}
+
+/// <summary>Refuses one version of a plugin on this server: what a server that can't load it says, for the host tests.</summary>
+public sealed class SampleCantLoad(string keyAtVersion) : IPluginInstallCheck
+{
+    public void Check(PluginManifest manifest, IEnumerable<PluginManifest> enabled)
+    {
+        if ($"{manifest.Key}@{manifest.Version}" == keyAtVersion)
+        {
+            throw new PluginException($"This server can't take {manifest.Key} {manifest.Version}.");
+        }
     }
 }
 
