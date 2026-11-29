@@ -6,6 +6,55 @@ All notable changes to AbpPlugin are written here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+Upgrades on every server or none, and going back. A host's migration adds seven columns and three tables (Upgrading,
+below). `@abpjs/plugin-web` moves to 0.4.0 with the packages, unchanged.
+
+### Added
+
+- **The version before is kept.** An upgrade keeps the version it replaced and its package
+  (`PluginInstallation.PreviousVersion`, `PreviousPackageHash`, `PreviousPackageBlob`) until the next upgrade succeeds,
+  and records whether it migrated the plugin's tables (`UpgradeMigrated`).
+- **Going back.** `PluginManager.GoBackAsync(key, evenIfMigrated, reason)` goes back to that version, on every server
+  or none, and holds the version gone back from. One that migrated as it came in is gone back from only with
+  `evenIfMigrated` (`PluginMigratedException` otherwise). It works in safe mode, changing the table only.
+- **Every server or none.** An upgrade takes the site's rollout lock and moves every server seen lately: each first
+  loads the new version and lets it go again, then, once all could, the server running it migrates and switches, and
+  the others switch at once. A server that can't load it refuses it before any switches; one that can't switch sends
+  every server back to the version before. Either way the call throws `PluginRolloutException` (`WentBack` says which)
+  and the row's `HeldVersion`, `HeldReason` and `HeldAt` name the version and why. Installing a held version again
+  clears the hold.
+- **Servers and rollouts on record.** `PluginServer` (each server says it's there every round, and goes as it stops),
+  `PluginRollout` and `PluginRolloutAnswer`; `PluginManager.RolloutsAsync(key)` gives a plugin's history.
+- **Settings:** `PluginHost:AnswerSeconds` (2), `PluginHost:RolloutSeconds` (120) and `PluginHost:ServerName`.
+- **`PluginInstallChecks.ForAnotherServer`**, true while a host's `IPluginInstallCheck` runs on a server trying a
+  version for another server's rollout: a check that's the site's decision (an advisory, a policy, an admin's consent)
+  was made where the rollout started, and may let it through.
+
+### Changed
+
+- **Enabling, disabling and removing a plugin, and a server's start, take the rollout lock**, so no whole-row write of
+  theirs undoes a rollout's. A server starting while a rollout runs waits for it to end.
+- **The reconciler can't stop on a storage call's own timeout**: any failure of a round but the server stopping is
+  logged and tried again.
+- **A server's notes about the version it loads** (its folder, why it isn't running, that it failed) are written only
+  while the row still names that version, so they can't undo a rollout another server made meanwhile.
+- **A system plugin upgraded from the image** drops a version kept from an upgrade by package: it isn't the one before.
+
+### Upgrading
+
+- **The host's migration:** seven nullable or defaulted columns on the plugins table (`PreviousVersion`,
+  `PreviousPackageHash`, `PreviousPackageBlob`, `UpgradeMigrated`, `HeldVersion`, `HeldReason`, `HeldAt`) and the tables
+  `plugin_servers`, `plugin_rollouts` and `plugin_rollout_answers`, from `ConfigurePlugins`. The context needn't declare
+  their sets. Add a migration as for any change to the model.
+- **Keep every server's package where the others reach it**, as before: the others fetch a new version from storage to
+  try it. A server that can't reach it refuses the upgrade.
+- **An upgrade's call now waits** for the other servers' answers: seconds, and at most `PluginHost:RolloutSeconds` for
+  each stage. Behind a proxy with a shorter timeout, raise it for the upgrade's route.
+- **Storage copies and backups** that list the packages in storage from the plugins table should list
+  `PreviousPackageBlob` too.
+
 ## [0.3.0] - 2026-11-27
 
 Countersigned packages: a site that trusts a countersigning authority's root (a marketplace) takes the packages it
