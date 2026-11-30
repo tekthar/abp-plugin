@@ -6,6 +6,26 @@ All notable changes to AbpPlugin are written here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
+Updates a host takes by itself (ADR 0003). Nothing changes for an upgrade as before, and there's no migration.
+`@abpjs/plugin-web` moves to 0.5.0 with the packages, unchanged.
+
+### Added
+
+- **Unattended upgrades.** `PluginManager.UpgradeAsync(key, path, PluginUpgradeOptions)` with `Unattended = true`
+  takes a version only when it's newer, not held, countersigned, and asks for nothing the installed version didn't:
+  nothing new, changed or gone in its manifest but fewer entries and other words for people; no migration, endpoint,
+  recurring job, event handled, seeder or extension point implemented, and no page check dropped, in its code. All of
+  it is checked on the server running the upgrade before the package is stored or any rollout starts. Otherwise it
+  throws `PluginUpdateWaitsException` with the `PluginAsk`s (kinds in `PluginAsks`), the plugin stays as it was, and the
+  version isn't held.
+- **`PluginUpgradeOptions.ExpectedVersion`**: the version the caller decided on; a package of another is refused.
+- **`PluginManifestChanges.AsksMore(installed, next)`**: what a new manifest asks for beside the installed one, for a
+  host to show its admins.
+- The sample's upgrade route takes `?unattended=true` and `?expected=`; the sample plugin built with `-p:SampleMore=true` adds a job and
+  a migration, for the tests.
+
 ## [0.4.0] - 2026-11-29
 
 Upgrades on every server or none, and going back. A host's migration adds seven columns and three tables (Upgrading,
