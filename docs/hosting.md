@@ -276,6 +276,30 @@ mode, where it changes the table only, so a site a new version broke can go back
 stays as the newer version left it: no migration is undone. Going back is checked against the site's trust as a new
 version is: a key the admins removed since, or unsigned packages turned off, refuse it.
 
+### Updates the host takes by itself
+
+A host that updates plugins by itself, on its admins' earlier word (a nightly job following a marketplace), upgrades
+with `UpgradeAsync(key, path, new PluginUpgradeOptions { Unattended = true, ExpectedVersion = version })` (ADR 0003).
+The version is taken only when it asks for nothing the installed one didn't; otherwise `PluginUpdateWaitsException`
+lists what it asks for as `PluginAsk`s (`Kind` one of `PluginAsks`, with `Where` and `Item`), the plugin stays as it
+was, and the version isn't held, so an admin can take it as usual. All of it is checked on the server running the
+upgrade, before the package is stored or any rollout starts:
+
+- **The version:** the one expected (`ExpectedVersion`, a package of another is refused), newer (not a rebuild or a
+  restore), and not held.
+- **The signature:** countersigned (`marketplace`).
+- **The manifest,** strictly (`PluginManifestChanges.AsksMore`): no `system` flag turning on, no new module, no new web
+  or server part; in other sections, no new entry (entries match by `key`, `id`, `name` or `slot`), no list of plain
+  values gaining or losing any, no value changed or gone but the words people read and where things sit, no name given
+  twice in two cases, and the personal-data map's entries matched whole (one gone counts). Fewer other entries,
+  sections or modules ask for nothing.
+- **The code,** loaded on this server and let go: no new migration, endpoint (public or not), recurring job (by type
+  and schedule), event handled, seeder or extension point implemented, and no page's own check dropped.
+
+Since it never migrates, going back from an unattended update never meets a moved schema. `PluginManifestChanges` is
+public, for a host that shows admins what a version asks for before they take it. The sample's upgrade route takes
+`?unattended=true` and `?expected=`.
+
 The sample's `SampleAdmin.cs` maps them under `/admin`, with the package as the request's body, each call in a
 unit of work of its own that isn't transactional (installing migrates the plugin, which needs connections of its own).
 Its `GET /admin/plugins`, `POST /admin/plugins`, `POST /admin/plugins/{key}/upgrade`, `.../disable`, `.../enable`,

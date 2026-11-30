@@ -34,6 +34,9 @@ removed while the application keeps running. A plugin isn't an ABP module: it sa
 - **Every server or none, and going back.** Every server tries a new version before any switches to it; one that can't
   load it, or can't switch, keeps or sends every server back on the version before, and the version is held. The
   version upgraded from is kept, and an admin can go back to it.
+- **Updates taken by themselves.** An unattended upgrade takes a countersigned version only when it asks for nothing the
+  installed one didn't (no migration, endpoint, job, event, seeder, or manifest entry new or changed), else says what it
+  asks for, so a host can update plugins at night on its admins' earlier word.
 - **Signed packages.** ECDSA P-256 over a digest of every file. A site trusts release keys (from its configuration, or
   built into the application) and publishers' keys its admins add. A package whose files changed after signing never
   goes in, and an upgrade must come from the plugin's own signer. Unsigned packages go in only where the server's

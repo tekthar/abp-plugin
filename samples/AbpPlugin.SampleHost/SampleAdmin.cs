@@ -30,8 +30,11 @@ public static class SampleAdmin
         admin.MapPost("/plugins", (HttpRequest request, PluginManager manager, IUnitOfWorkManager units, CancellationToken cancellationToken) =>
             WithPackageAsync(request, path => InUnitAsync(units, async () => Results.Ok(Row(await manager.InstallAsync(path, cancellationToken: cancellationToken))))));
 
-        admin.MapPost("/plugins/{key}/upgrade", (string key, HttpRequest request, PluginManager manager, IUnitOfWorkManager units, CancellationToken cancellationToken) =>
-            WithPackageAsync(request, path => InUnitAsync(units, async () => Results.Ok(Row(await manager.UpgradeAsync(key, path, cancellationToken: cancellationToken))))));
+        // ?unattended=true: as an update the site takes by itself (PluginUpgradeOptions.Unattended); ?expected=: the version decided on.
+        admin.MapPost("/plugins/{key}/upgrade", (string key, bool? unattended, string? expected, HttpRequest request, PluginManager manager, IUnitOfWorkManager units,
+            CancellationToken cancellationToken) =>
+            WithPackageAsync(request, path => InUnitAsync(units, async () => Results.Ok(Row(await manager.UpgradeAsync(key, path,
+                new PluginUpgradeOptions { Unattended = unattended ?? false, ExpectedVersion = expected }, cancellationToken))))));
 
         admin.MapPost("/plugins/{key}/go-back", (string key, bool? evenIfMigrated, PluginManager manager, IUnitOfWorkManager units, CancellationToken cancellationToken) =>
             InUnitAsync(units, async () => Results.Ok(Row(await manager.GoBackAsync(key, evenIfMigrated ?? false, cancellationToken: cancellationToken)))));

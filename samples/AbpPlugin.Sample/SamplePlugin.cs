@@ -19,8 +19,20 @@ public sealed class SamplePlugin : PluginEntry
         .AddLocalEventHandler<VisitRecorded, VisitHeard>()
         .AddEndpoint<Ping>("GET", "ping")
         .AddEndpoint<RecordVisit>("POST", "visit")
-        .AddHealthCheck<SampleCheck>("sample");
+        .AddHealthCheck<SampleCheck>("sample")
+#if SAMPLE_MORE
+        .AddRecurringJob<SampleTidy>("0 3 * * *")
+#endif
+        ;
 }
+
+#if SAMPLE_MORE
+/// <summary>Built only with -p:SampleMore=true: a job a later version adds, which an update taken by itself waits on.</summary>
+public sealed class SampleTidy : IRecurringJob
+{
+    public Task ExecuteAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+#endif
 
 public sealed class Visit
 {

@@ -12,6 +12,8 @@
     <OutputPath>bin\$(Configuration)\v$(PluginVersion)\</OutputPath>
     <!-- The package goes beside the project, as artifacts/plugins/{key}-{version}/; no zip unless asked. -->
     <AbpPluginZip Condition="'$(AbpPluginZip)' == ''">false</AbpPluginZip>
+    <!-- -p:SampleMore=true: a version that adds a recurring job and a migration, for the tests of updates taken by themselves. -->
+    <DefineConstants Condition="'$(SampleMore)' == 'true'">$(DefineConstants);SAMPLE_MORE</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>

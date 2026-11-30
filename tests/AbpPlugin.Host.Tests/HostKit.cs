@@ -60,12 +60,19 @@ public sealed class SamplePackages : IAsyncLifetime
     /// <summary>0.2.0 countersigned as 0.1.0: the authority's word about another version.</summary>
     public string WrongVersion020 => Path.Combine(_work, "acme.abp-sample-0.2.0-wrong-version.zip");
 
+    /// <summary>0.2.0, countersigned, whose manifest adds a contribution 0.1.0 hadn't: an update taken by itself waits.</summary>
+    public string Asks020 => Path.Combine(_work, "acme.abp-sample-0.2.0-asks.zip");
+
+    /// <summary>0.3.0 built with a recurring job and a migration 0.1.0 hadn't, countersigned: an update taken by itself waits.</summary>
+    public string More030 => Path.Combine(_work, "acme.abp-sample-0.3.0-more.zip");
+
     public async Task InitializeAsync()
     {
         (string privatePem, string publicPem, _) = PluginSignature.CreateKey();
         PublicKey = publicPem;
         string v010 = await BuildAsync("0.1.0");
         string v020 = await BuildAsync("0.2.0");
+        string v030 = await BuildAsync("0.3.0", more: true);
         AddWebPart(v010, "0.1.0");
         AddWebPart(v020, "0.2.0");
 
@@ -109,6 +116,20 @@ public sealed class SamplePackages : IAsyncLifetime
         string wrongVersion = Copy(v020, "wrong-version-020");
         PluginCountersignature.Countersign(wrongVersion, rootPrivate, "The marketplace", Key, "0.1.0", Certify(publicPem, "acme", "Acme"));
         ZipFile.CreateFromDirectory(wrongVersion, WrongVersion020);
+
+        string asks = Copy(v020, "asks-020");
+        string manifest = Path.Combine(asks, PluginPackageFormat.Current.Manifest);
+        System.Text.Json.Nodes.JsonObject json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
+        json["acme.widgets@1"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject { ["key"] = "more" });
+        File.WriteAllText(manifest, json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        PluginSignature.Sign(asks, privatePem, "Acme");
+        PluginCountersignature.Countersign(asks, rootPrivate, "The marketplace", Key, "0.2.0", Certify(publicPem, "acme", "Acme"));
+        ZipFile.CreateFromDirectory(asks, Asks020);
+
+        AddWebPart(v030, "0.3.0");
+        PluginSignature.Sign(v030, privatePem, "Acme");
+        PluginCountersignature.Countersign(v030, rootPrivate, "The marketplace", Key, "0.3.0", Certify(publicPem, "acme", "Acme"));
+        ZipFile.CreateFromDirectory(v030, More030);
     }
 
     public Task DisposeAsync()
@@ -118,7 +139,7 @@ public sealed class SamplePackages : IAsyncLifetime
     }
 
     /// <summary>The sample plugin built at <paramref name="version"/> into a folder of its own, as its build packs it.</summary>
-    private async Task<string> BuildAsync(string version)
+    private async Task<string> BuildAsync(string version, bool more = false)
     {
         string package = Path.Combine(_work, $"acme.abp-sample-{version}") + Path.DirectorySeparatorChar;
         ProcessStartInfo start = new("dotnet")
@@ -126,7 +147,7 @@ public sealed class SamplePackages : IAsyncLifetime
             ArgumentList =
             {
                 "build", SampleProject(), "-c", "Release", "-nologo", "-v", "quiet",
-                $"-p:PluginVersion={version}", $"-p:AbpPluginPackageDir={package}", "-p:AbpPluginZip=false",
+                $"-p:PluginVersion={version}", $"-p:AbpPluginPackageDir={package}", "-p:AbpPluginZip=false", $"-p:SampleMore={(more ? "true" : "false")}",
             },
             RedirectStandardOutput = true,
             RedirectStandardError = true,

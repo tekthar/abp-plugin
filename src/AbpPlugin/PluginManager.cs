@@ -341,7 +341,21 @@ public sealed class PluginManager(
     /// Callers in flight finish on the old version; new calls go to the new one. A disabled plugin stays disabled, its
     /// files and schema upgraded.
     /// </summary>
-    public async Task<PluginInstallation> UpgradeAsync(string key, string sourcePath, bool fromImage = false, CancellationToken cancellationToken = default)
+    public Task<PluginInstallation> UpgradeAsync(string key, string sourcePath, bool fromImage = false, CancellationToken cancellationToken = default) =>
+        UpgradeAsync(key, sourcePath, fromImage, PluginUpgradeOptions.ByAdmin, cancellationToken);
+
+    /// <summary>
+    /// Upgrades as <see cref="UpgradeAsync(string, string, bool, CancellationToken)"/> does, as <paramref name="options"/>
+    /// say: a package of another version than <see cref="PluginUpgradeOptions.ExpectedVersion"/> is refused. An unattended
+    /// upgrade (<see cref="PluginUpgradeOptions.Unattended"/>), an update the site takes by itself, throws
+    /// <see cref="PluginUpdateWaitsException"/> when the version is held or asks for more than the installed one: what its
+    /// signature and manifest show, then what its code registers, read on this server before the package is stored. No
+    /// other server tries it then, and it isn't held.
+    /// </summary>
+    public Task<PluginInstallation> UpgradeAsync(string key, string sourcePath, PluginUpgradeOptions options, CancellationToken cancellationToken = default) =>
+        UpgradeAsync(key, sourcePath, fromImage: false, options, cancellationToken);
+
+    private async Task<PluginInstallation> UpgradeAsync(string key, string sourcePath, bool fromImage, PluginUpgradeOptions options, CancellationToken cancellationToken)
     {
         // One rollout at a time on the site, taken before this server's gate: a server waiting its turn still answers the
         // rollout under way. A system plugin from the image is upgraded as its server starts, under the start's lock.
@@ -386,9 +400,24 @@ public sealed class PluginManager(
                 await trust.EnsureMayInstallAsync(manifest, check, row, cancellationToken);
             }
 
+            if (options.ExpectedVersion is { } expected && SemanticVersion.Parse(expected).CompareTo(SemanticVersion.Parse(manifest.Version)) != 0)
+            {
+                throw new PluginException($"The package is '{key}' {manifest.Version}, not {expected}.");
+            }
+
+            if (options.Unattended)
+            {
+                await EnsureAsksNothingMoreAsync(row, manifest, check, rebuild, cancellationToken);
+            }
+
             if (!fromImage && !rebuild)
             {
                 string stored = CopyToStore(source, manifest);
+                if (options.Unattended)
+                {
+                    await EnsureRegistersNothingMoreAsync(row, manifest, stored);
+                }
+
                 (string hash, string blob) = await packages.StoreAsync(stored, manifest, cancellationToken);
                 await PluginPackages.MarkAsync(stored, hash, cancellationToken);
                 return await RollOutAsync(row, new RolloutTarget(manifest, stored, hash, blob, check), goingBack: false, reason: null);
@@ -839,6 +868,141 @@ public sealed class PluginManager(
             logger.LogWarning(ex, "Plugin {Key}: the installed version's migrations couldn't be read; the new one's count as new", row.Key);
             return true;
         }
+    }
+
+    /// <summary>
+    /// An unattended upgrade's first checks, before the package is stored: it must be newer than the installed version
+    /// (not a rebuild or a restore), countersigned, and its manifest must ask for nothing more than the installed one's.
+    /// </summary>
+    private async Task EnsureAsksNothingMoreAsync(PluginInstallation row, PluginManifest manifest, PluginSignatureCheck check, bool rebuild, CancellationToken cancellationToken)
+    {
+        if (rebuild)
+        {
+            throw new PluginException($"Version {manifest.Version} is not newer than installed {row.Version}.");
+        }
+
+        PluginManifest installed = runtime.Find(row.Key)?.Manifest ?? PluginManifest.Load(await LocalFolderAsync(row, cancellationToken));
+        List<PluginAsk> asks = [];
+        // A version that didn't stay, or one before it, isn't taken by itself again (an admin may still take it).
+        if (row.HeldVersion is { } held && SemanticVersion.Parse(held).CompareTo(SemanticVersion.Parse(manifest.Version)) >= 0)
+        {
+            asks.Add(new PluginAsk(PluginAsks.Held, "held", row.HeldReason ?? held));
+        }
+
+        if (check.Kind != PluginSignatureKinds.Marketplace)
+        {
+            asks.Add(new PluginAsk(PluginAsks.NotCountersigned, "signature"));
+        }
+
+        asks.AddRange(PluginManifestChanges.AsksMore(installed, manifest));
+        if (asks.Count > 0)
+        {
+            logger.LogInformation("Plugin {Key}: {To} not taken by itself, it waits for an admin: {Asks}", row.Key, manifest.Version, string.Join("; ", asks));
+            throw new PluginUpdateWaitsException(row.Name, manifest.Version, asks);
+        }
+    }
+
+    /// <summary>
+    /// An unattended upgrade's check of what the version's code registers, on this server alone, before its package is
+    /// stored or any rollout starts: it's loaded from <paramref name="folder"/>, read and let go. Asking for more throws
+    /// <see cref="PluginUpdateWaitsException"/>; failing to load is refused as any upgrade that can't load is.
+    /// </summary>
+    private async Task EnsureRegistersNothingMoreAsync(PluginInstallation row, PluginManifest manifest, string folder)
+    {
+        LoadedPlugin next;
+        try
+        {
+            next = Load(manifest, folder);
+        }
+        catch (Exception ex) when (ex is not PluginException)
+        {
+            throw new PluginException($"'{row.Name}' {manifest.Version} couldn't be loaded on this server: {Sentence(ex.Message)}");
+        }
+
+        List<PluginAsk> asks;
+        try
+        {
+            asks = await RegistersMoreAsync(row, next, runtime.Find(row.Key));
+        }
+        finally
+        {
+            await ReleaseAsync(next);
+        }
+
+        if (asks.Count > 0)
+        {
+            logger.LogInformation("Plugin {Key}: {To} not taken by itself, it waits for an admin: {Asks}", row.Key, manifest.Version, string.Join("; ", asks));
+            throw new PluginUpdateWaitsException(row.Name, manifest.Version, asks);
+        }
+    }
+
+    /// <summary>
+    /// What a version's code registers that the installed version's doesn't: migrations (by their names in each version's
+    /// code), endpoints (public or not), recurring jobs (by type and schedule), events handled, seeders and the extension
+    /// points it implements; and the pages' own checks on who sees them that it dropped. The installed version is loaded to
+    /// read them when it isn't running here; when it can't be, everything the new one registers counts as new.
+    /// </summary>
+    private async Task<List<PluginAsk>> RegistersMoreAsync(PluginInstallation row, LoadedPlugin next, LoadedPlugin? running)
+    {
+        LoadedPlugin? installed = running;
+        bool loadedHere = false;
+        try
+        {
+            if (installed is null)
+            {
+                try
+                {
+                    string folder = await LocalFolderAsync(row, CancellationToken.None);
+                    installed = Load(PluginManifest.Load(folder), folder);
+                    loadedHere = true;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Plugin {Key}: the installed version couldn't be read; all the new one registers counts as new", row.Key);
+                }
+            }
+
+            List<PluginAsk> asks = [];
+            HashSet<string> migrations = await MigrationsOfAsync(next);
+            if (installed is not null)
+            {
+                migrations.ExceptWith(await MigrationsOfAsync(installed));
+            }
+
+            if (migrations.Count > 0)
+            {
+                asks.Add(new PluginAsk(PluginAsks.Migrations, "migrations"));
+            }
+
+            PluginRegistrations now = next.Registrations;
+            PluginRegistrations was = installed?.Registrations ?? new PluginRegistrations();
+            void Add(string kind, string where, IEnumerable<string> found, IEnumerable<string> before)
+            {
+                foreach (string item in found.Distinct(StringComparer.Ordinal).Except(before, StringComparer.Ordinal).Order(StringComparer.Ordinal))
+                {
+                    asks.Add(new PluginAsk(kind, where, item));
+                }
+            }
+
+            Add(PluginAsks.PublicEndpoints, "endpoints", now.Endpoints.Where(e => e.Public).Select(EndpointOf), was.Endpoints.Where(e => e.Public).Select(EndpointOf));
+            Add(PluginAsks.Endpoints, "endpoints", now.Endpoints.Where(e => !e.Public).Select(EndpointOf), was.Endpoints.Select(EndpointOf));
+            Add(PluginAsks.Jobs, "jobs", now.Jobs.Select(j => $"{NameOf(j.JobType)} ({j.Cron})"), was.Jobs.Select(j => $"{NameOf(j.JobType)} ({j.Cron})"));
+            Add(PluginAsks.Events, "events", now.EventHandlers.Select(h => NameOf(h.EventType)), was.EventHandlers.Select(h => NameOf(h.EventType)));
+            Add(PluginAsks.Seeders, "seeders", now.Seeders.Select(d => NameOf(d.SeederType)), was.Seeders.Select(d => NameOf(d.SeederType)));
+            Add(PluginAsks.Extensions, "extensions", now.Extensions.Select(e => NameOf(e.ExtensionPointType)), was.Extensions.Select(e => NameOf(e.ExtensionPointType)));
+            Add(PluginAsks.PageChecks, "pages", was.PageAccess.Select(a => a.PageKey), now.PageAccess.Select(a => a.PageKey));
+            return asks;
+        }
+        finally
+        {
+            if (loadedHere && installed is not null)
+            {
+                await ReleaseAsync(installed);
+            }
+        }
+
+        static string NameOf(Type type) => type.FullName ?? type.Name;
+        static string EndpointOf(EndpointRegistration e) => $"{e.Method} {e.Pattern}";
     }
 
     /// <summary>Every migration a plugin's version carries, by context and name.</summary>
