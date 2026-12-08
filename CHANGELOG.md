@@ -6,6 +6,11 @@ All notable changes to AbpPlugin are written here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+Unattended upgrades take the server's release keys too (ADR 0003, amendment). No migration, and nothing changes
+for an admin's upgrade. `@abpjs/plugin-web` moves to 0.6.0 with the packages, unchanged.
+
 ### Changed
 
 - **Unattended upgrades take the server's release keys too** (ADR 0003, amendment). A version signed with one of the
