@@ -416,6 +416,9 @@ public sealed class PluginManager(
                 if (options.Unattended)
                 {
                     await EnsureRegistersNothingMoreAsync(row, manifest, stored);
+                    // Which rule let it in, for the host's audit too: the row it gets back keeps the signature's kind and keys.
+                    logger.LogInformation("Plugin {Key}: {To} is taken by itself, {Rule}", key, manifest.Version,
+                        check.Kind == PluginSignatureKinds.Release ? $"signed with release key {check.KeyId}" : $"countersigned by root {check.RootKeyId} for {check.Listing} {check.ListingVersion}");
                 }
 
                 (string hash, string blob) = await packages.StoreAsync(stored, manifest, cancellationToken);
@@ -889,7 +892,7 @@ public sealed class PluginManager(
             asks.Add(new PluginAsk(PluginAsks.Held, "held", row.HeldReason ?? held));
         }
 
-        if (check.Kind != PluginSignatureKinds.Marketplace)
+        if (!trust.MayTakeUnattended(check))
         {
             asks.Add(new PluginAsk(PluginAsks.NotCountersigned, "signature"));
         }

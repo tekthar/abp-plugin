@@ -287,7 +287,11 @@ upgrade, before the package is stored or any rollout starts:
 
 - **The version:** the one expected (`ExpectedVersion`, a package of another is refused), newer (not a rebuild or a
   restore), and not held.
-- **The signature:** countersigned (`marketplace`).
+- **The signature:** countersigned (`marketplace`) for that plugin and version, or signed with one of the server's
+  release keys (`release`: the host application's built in, and `PluginHost:ReleaseKeys`), as a host signs its own
+  extensions (`PluginTrust.MayTakeUnattended`). A publisher's key alone waits, even one that is a release key on
+  another server. The row the upgrade returns says which let it in (`SignatureKind`, with `SignerKeyId` and
+  `CountersignerKeyId`): put it in the host's audit, so its admins can tell the two apart.
 - **The manifest,** strictly (`PluginManifestChanges.AsksMore`): no `system` flag turning on, no new module, no new web
   or server part; in other sections, no new entry (entries match by `key`, `id`, `name` or `slot`), no list of plain
   values gaining or losing any, no value changed or gone but the words people read and where things sit, no name given

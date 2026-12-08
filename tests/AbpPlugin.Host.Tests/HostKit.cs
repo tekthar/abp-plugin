@@ -66,6 +66,15 @@ public sealed class SamplePackages : IAsyncLifetime
     /// <summary>0.3.0 built with a recurring job and a migration 0.1.0 hadn't, countersigned: an update taken by itself waits.</summary>
     public string More030 => Path.Combine(_work, "acme.abp-sample-0.3.0-more.zip");
 
+    /// <summary>A release key's public half (PEM), which a host given it trusts as its own release key.</summary>
+    public string ReleaseKey { get; private set; } = "";
+
+    /// <summary>0.1.0 signed with the release key, as a host application signs its own extensions.</summary>
+    public string Release010 => Path.Combine(_work, "acme.abp-sample-0.1.0-release.zip");
+
+    /// <summary>0.2.0 signed with the release key.</summary>
+    public string Release020 => Path.Combine(_work, "acme.abp-sample-0.2.0-release.zip");
+
     public async Task InitializeAsync()
     {
         (string privatePem, string publicPem, _) = PluginSignature.CreateKey();
@@ -130,6 +139,15 @@ public sealed class SamplePackages : IAsyncLifetime
         PluginSignature.Sign(v030, privatePem, "Acme");
         PluginCountersignature.Countersign(v030, rootPrivate, "The marketplace", Key, "0.3.0", Certify(publicPem, "acme", "Acme"));
         ZipFile.CreateFromDirectory(v030, More030);
+
+        (string releasePrivate, string releasePublic, _) = PluginSignature.CreateKey();
+        ReleaseKey = releasePublic;
+        foreach ((string folder, string name, string zip) in new[] { (v010, "release-010", Release010), (v020, "release-020", Release020) })
+        {
+            string release = Copy(folder, name);
+            PluginSignature.Sign(release, releasePrivate, "The host's release");
+            ZipFile.CreateFromDirectory(release, zip);
+        }
     }
 
     public Task DisposeAsync()
@@ -224,7 +242,8 @@ public sealed class SampleHost : IAsyncDisposable
     /// <param name="sameSiteAs">Another server of the same site: this one runs on its database and its blob store.</param>
     /// <param name="cantLoad">A plugin's version this server can't take ("key@version"), as an older server can't.</param>
     /// <param name="name">The server's name, as rollouts say it.</param>
-    public SampleHost(string? countersignerRoot = null, SampleHost? sameSiteAs = null, string? cantLoad = null, string? name = null)
+    /// <param name="releaseKey">A release key the server trusts (<c>PluginHost:ReleaseKeys</c>, PEM), or none.</param>
+    public SampleHost(string? countersignerRoot = null, SampleHost? sameSiteAs = null, string? cantLoad = null, string? name = null, string? releaseKey = null)
     {
         _ownsDatabase = sameSiteAs is null;
         Database = sameSiteAs?.Database ?? "abp_plugin_host_" + Guid.NewGuid().ToString("N")[..12];
@@ -242,6 +261,7 @@ public sealed class SampleHost : IAsyncDisposable
         Environment.SetEnvironmentVariable("PluginHost__AdminsMayAllowUnsigned", "true");
         // Every host sets it, so one host's root isn't left for the next.
         Environment.SetEnvironmentVariable("PluginHost__CountersignerRoots__0", countersignerRoot ?? "");
+        Environment.SetEnvironmentVariable("PluginHost__ReleaseKeys__0", releaseKey ?? "");
         _factory = new WebApplicationFactory<Program>();
         Client = _factory.CreateClient();
         Client.DefaultRequestHeaders.Add(SampleAccount.Header, Admin.ToString());

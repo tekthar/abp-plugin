@@ -174,6 +174,15 @@ public sealed class PluginTrust(IServiceScopeFactory scopes, IConfiguration conf
     /// <summary>Whether a system plugin from the server's own folders may load: signed by a release key, or the server allows unsigned ones.</summary>
     public bool MayLoadSystem(PluginSignatureCheck check) => check.Kind == PluginSignatureKinds.Release || AllowUnsignedSystem;
 
+    /// <summary>
+    /// Whether an update may be taken unattended as far as its signature goes (<see cref="PluginUpgradeOptions.Unattended"/>,
+    /// docs/adr/0003): signed with one of this server's release keys (<see cref="ReleaseKeys"/>: the host application's built
+    /// in, and <c>PluginHost:ReleaseKeys</c>), or countersigned by an authority the site trusts, for the plugin's version
+    /// (<see cref="EnsureMayInstallAsync"/> holds it to that). Never a publisher's key alone, an unknown one, or none: an
+    /// admin takes those. The same signatures an admin's upgrade takes from the host's own release and its marketplace.
+    /// </summary>
+    public bool MayTakeUnattended(PluginSignatureCheck check) => check.Kind is PluginSignatureKinds.Release or PluginSignatureKinds.Marketplace;
+
     public static string NotRelease(string key) =>
         $"'{key}' is a system plugin, which only {PluginHostProfile.Current.ProductName}'s release key signs, and this one isn't signed with it. A server built without the release key " +
         "may sign its own with a key it adds to PluginHost:ReleaseKeys, or load unsigned system plugins with PluginHost:AllowUnsignedSystem.";

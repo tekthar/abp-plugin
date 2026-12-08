@@ -6,6 +6,20 @@ All notable changes to AbpPlugin are written here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Unattended upgrades take the server's release keys too** (ADR 0003, amendment). A version signed with one of the
+  server's release keys (the host application's built in, and `PluginHost:ReleaseKeys`) is taken unattended as a
+  countersigned one is, when it asks for nothing more; before, it waited for an admin as "not countersigned", so a
+  host's own extensions never updated by themselves. A publisher's key alone still waits. `PluginAsks.NotCountersigned`
+  keeps its value and now says both.
+
+### Added
+
+- **`PluginTrust.MayTakeUnattended(check)`**: whether a signature lets an update in unattended.
+- The returned row's `SignatureKind` (`release` or `marketplace`) says which let it in, for the host's audit, and
+  AbpPlugin logs it.
+
 ## [0.5.0] - 2026-11-30
 
 Updates a host takes by itself (ADR 0003). Nothing changes for an upgrade as before, and there's no migration.

@@ -25,7 +25,8 @@ upgrade, before the package is stored or any rollout starts, so no other server 
 - **The version:** it must be the one the host decided on (`ExpectedVersion`, for any upgrade that gives it), newer
   (not a rebuild or a restore), and not held (a version a server couldn't take, or an admin went back from, or one
   before it).
-- **The signature:** countersigned (`marketplace`), by an authority the site trusts, for the plugin's own publisher.
+- **The signature:** countersigned (`marketplace`), by an authority the site trusts, for the plugin's own publisher;
+  or, since 0.6.0, signed with one of the server's release keys (Amendment, below).
 - **The manifest** (`PluginManifestChanges.AsksMore`), strictly: whatever isn't the same, fewer entries, or other
   words for people counts.
   - no `system` flag turning on, no new module required, no web or server part where it had none;
@@ -54,3 +55,26 @@ upgrade, before the package is stored or any rollout starts, so no other server 
   false alarm costs an admin's click, a missed widening costs the site.
 - Checking a version that waits costs a load and an unload on one server, and its folder stays in the plugins' store
   until the next version of the plugin.
+
+## Amendment, 8 December 2026: the host's release keys
+
+A host signs its own extensions with its release key and puts them on its marketplace. An admin's upgrade takes them
+(`EnsureMayInstallAsync`: a release key is the strongest signature a server knows), but an unattended one waited for
+an admin as "not countersigned", so a host's own extensions never updated at night.
+
+**An unattended upgrade also takes a version signed with one of the server's release keys
+(`PluginTrust.MayTakeUnattended`).** The rest stands: the version expected, newer and not held; nothing more asked in
+its manifest or its code.
+
+- **The host names the keys,** as it does for every other check: the ones its application builds in
+  (`PluginHostProfile.ReleaseKeys`) and the ones its operator adds (`PluginHost:ReleaseKeys`). AbpPlugin names none.
+  The same key trusted only as a publisher's waits: what counts is that the server holds it as a release key.
+- **It's held to the version decided on** by `ExpectedVersion`, which an unattended caller gives: a release key's
+  signature says nothing of a listing or a version, so the host's own choice of version is what binds it. A
+  countersignature stays bound to its listing and version too.
+- **The audit says which rule let it in.** The row the upgrade returns keeps the signature's kind (`release` or
+  `marketplace`) and keys, and AbpPlugin logs it; the host writes it in its audit.
+
+A release key is a server's strongest trust already: it loads system plugins and the host's own. Taking its versions
+at night adds no signer an admin's upgrade wouldn't take, only the timing, which the manifest and code checks still
+bound.

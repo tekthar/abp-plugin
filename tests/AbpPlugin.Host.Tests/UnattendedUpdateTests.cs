@@ -6,8 +6,9 @@ using Microsoft.Extensions.DependencyInjection;
 namespace AbpPlugin.Host.Tests;
 
 /// <summary>
-/// Updates a site takes by itself (<see cref="PluginUpgradeOptions.Unattended"/>): a countersigned version that asks for
-/// nothing more is taken as an admin's upgrade is; one that isn't countersigned, adds to its manifest, registers a job
+/// Updates a site takes by itself (<see cref="PluginUpgradeOptions.Unattended"/>): a countersigned version, or one signed
+/// with one of the server's release keys, that asks for nothing more is taken as an admin's upgrade is; one that is
+/// neither (its publisher's key alone, even one that is a release key elsewhere), adds to its manifest, registers a job
 /// or a migration, or is held waits for an admin, before any rollout starts, the plugin stays on its version, and the
 /// version isn't held for it. A package of another version than the one decided on is refused.
 /// </summary>
@@ -26,6 +27,32 @@ public sealed class UnattendedUpdateTests(SamplePackages packages)
 
         Assert.Equal(("0.2.0", "Enabled", PluginSignatureKinds.Marketplace, "0.1.0", null), (updated.Version, updated.State, updated.SignatureKind, updated.PreviousVersion, updated.HeldVersion));
         Assert.Equal("0.2.0", host.Running(SamplePackages.Key));
+    }
+
+    [Fact]
+    public async Task A_version_signed_with_one_of_the_servers_release_keys_is_taken()
+    {
+        await using SampleHost host = new(packages.RootKey, releaseKey: packages.ReleaseKey);
+        await host.InstalledAsync("/admin/plugins", packages.Release010);
+
+        SampleAdmin.PluginRow updated = await host.InstalledAsync($"{Unattended}&expected=0.2.0", packages.Release020);
+
+        Assert.Equal(("0.2.0", "Enabled", PluginSignatureKinds.Release, "0.1.0", null), (updated.Version, updated.State, updated.SignatureKind, updated.PreviousVersion, updated.HeldVersion));
+        Assert.Equal("0.2.0", host.Running(SamplePackages.Key));
+    }
+
+    [Fact]
+    public async Task The_same_key_trusted_only_as_a_publisher_waits_for_an_admin()
+    {
+        // The server names its release keys; the key itself doesn't make it one.
+        await using SampleHost host = new(packages.RootKey);
+        await host.TrustAsync(packages.ReleaseKey);
+        await host.InstalledAsync("/admin/plugins", packages.Release010);
+
+        string waits = await host.RefusedAsync(Unattended, packages.Release020);
+
+        Assert.Contains("waits for an admin: it isn't countersigned by an authority the site trusts, nor signed with one of the server's release keys", waits);
+        await AssertStaysAsync(host);
     }
 
     [Fact]

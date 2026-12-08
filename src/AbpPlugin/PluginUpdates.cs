@@ -10,11 +10,13 @@ public sealed record PluginUpgradeOptions
 
     /// <summary>
     /// An update the site takes by itself, on its admins' earlier word rather than now (docs/adr/0003). It's taken only
-    /// when it's newer, not held, countersigned by an authority the site trusts, and asks for nothing the installed
-    /// version didn't: nothing new or changed in its manifest (<see cref="PluginManifestChanges.AsksMore"/>), and no
-    /// migration, endpoint, recurring job, event handled, seeder or extension point implemented that the installed one
-    /// hadn't, nor a page check it dropped. Otherwise it waits for an admin: <see cref="PluginUpdateWaitsException"/>, the
-    /// version isn't held, and no other server has tried it.
+    /// when it's newer, not held, signed with one of the server's release keys or countersigned by an authority the site
+    /// trusts (<see cref="PluginTrust.MayTakeUnattended"/>), and asks for nothing the installed version didn't: nothing new
+    /// or changed in its manifest (<see cref="PluginManifestChanges.AsksMore"/>), and no migration, endpoint, recurring
+    /// job, event handled, seeder or extension point implemented that the installed one hadn't, nor a page check it
+    /// dropped. Otherwise it waits for an admin: <see cref="PluginUpdateWaitsException"/>, the version isn't held, and no
+    /// other server has tried it. Taken, the row it returns says which signature let it in
+    /// (<see cref="PluginInstallation.SignatureKind"/> <c>release</c> or <c>marketplace</c>, with its keys), for the host's audit.
     /// </summary>
     public bool Unattended { get; init; }
 
@@ -30,7 +32,7 @@ public sealed record PluginAsk(string Kind, string Where, string? Item = null)
 {
     public override string ToString() => Kind switch
     {
-        PluginAsks.NotCountersigned => "it isn't countersigned by an authority the site trusts",
+        PluginAsks.NotCountersigned => "it isn't countersigned by an authority the site trusts, nor signed with one of the server's release keys",
         PluginAsks.Held => $"it's held: {Item}",
         PluginAsks.System => "it becomes a system plugin",
         PluginAsks.Module => $"it requires '{Item}'",
@@ -53,7 +55,10 @@ public sealed record PluginAsk(string Kind, string Where, string? Item = null)
 /// <summary>What <see cref="PluginAsk.Kind"/> says, for a host to put in its own words.</summary>
 public static class PluginAsks
 {
-    /// <summary>The package isn't countersigned (<see cref="PluginSignatureKinds.Marketplace"/>).</summary>
+    /// <summary>
+    /// The package is neither countersigned (<see cref="PluginSignatureKinds.Marketplace"/>) nor signed with a release key
+    /// (<see cref="PluginSignatureKinds.Release"/>): a publisher's key alone, an unknown one, or none.
+    /// </summary>
     public const string NotCountersigned = "not-countersigned";
 
     /// <summary>The version is held (a server couldn't take it, or an admin went back from it); the item is why.</summary>
